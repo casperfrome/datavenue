@@ -113,6 +113,7 @@ const QUIET = [
   /^\/perf\/overview$/,
   /^\/perf\/quick-audit$/,
   /^\/perf\/batch-explain$/,
+  /^\/perf\/downstream\/batch$/,
   /^\/perf\/runs\/[^/]+$/,
 ]
 
@@ -128,6 +129,7 @@ const ASYNC_TRIGGERS = [
   /^\/perf\/sync$/,
   /^\/perf\/quick-audit$/,
   /^\/perf\/batch-explain$/,
+  /^\/perf\/downstream\/batch$/,
   /^\/perf\/runs$/,
   /^\/auth\/login$/,
 ]
@@ -205,6 +207,10 @@ const LABELS: [RegExp, string][] = [
   [/^\/monitor\/runs$/, '监控批次'],
   [/^\/monitor\/results\/[^/]+$/, '监控异常明细'],
   [/^\/perf\/overview$/, '性能分析概览'],
+  [/^\/perf\/rankings$/, '统一性能主榜'],
+  [/^\/perf\/tasks\/[^/]+\/error$/, '拉取任务报错日志'],
+  [/^\/perf\/etls\/[^/]+\/downstream$/, '核验下游卡片消费'],
+  [/^\/perf\/downstream\/batch$/, '批量核验下游卡片'],
   [/^\/perf\/leaderboard$/, '观远线上慢 ETL 巡检榜'],
   [/^\/perf\/quick-audit$/, '目录静态快评'],
   [/^\/perf\/batch-explain$/, '批量 Spark EXPLAIN'],

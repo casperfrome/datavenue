@@ -513,6 +513,50 @@ def collect_tasks(state: Any) -> dict[str, list[dict[str, Any]]]:
                     "page": "performance",
                 })
 
+        dbj = getattr(perf, "downstream_batch_job", None)
+        if dbj is not None:
+            done = int(dbj.progress.get("done") or 0)
+            total = int(dbj.progress.get("total") or 0)
+            succ = int(dbj.progress.get("succeeded") or 0)
+            fail = int(dbj.progress.get("failed") or 0)
+            dbj_id = f"perf_downstream_batch:{dbj.started_at or 'current'}"
+            if dbj.running:
+                cur_txt = f" · {dbj.current_flow_name}" if dbj.current_flow_name else ""
+                active.append({
+                    "id": dbj_id,
+                    "kind": "perf_downstream_batch",
+                    "label": f"性能分析 · 下游卡片核验（{total} 个）",
+                    "method": "POST",
+                    "path": "/api/perf/downstream/batch",
+                    "status": "pending",
+                    "startedAt": dbj.started_at,
+                    "endedAt": None,
+                    "elapsedMs": _elapsed_ms(dbj.started_at, None, now_dt),
+                    "progressText": f"{done}/{total}{cur_txt}",
+                    "done": done,
+                    "total": total,
+                    "error": None,
+                    "page": "performance",
+                })
+            elif dbj.last_status and _within_recent(dbj.finished_at, now_dt):
+                is_err = dbj.last_status != "ok"
+                recent.append({
+                    "id": dbj_id,
+                    "kind": "perf_downstream_batch",
+                    "label": f"性能分析 · 下游卡片核验（{total} 个）",
+                    "method": "POST",
+                    "path": "/api/perf/downstream/batch",
+                    "status": "error" if is_err else "ok",
+                    "startedAt": dbj.started_at,
+                    "endedAt": dbj.finished_at,
+                    "elapsedMs": _elapsed_ms(dbj.started_at, dbj.finished_at, now_dt),
+                    "progressText": f"完成 {succ}/{total}" + (f"（失败 {fail}）" if fail else ""),
+                    "done": done,
+                    "total": total,
+                    "error": (dbj.error or "下游卡片核验失败") if is_err else None,
+                    "page": "performance",
+                })
+
     if db is not None:
         try:
             running_perf = db.all("SELECT * FROM perf_runs WHERE status = 'running' ORDER BY id DESC")

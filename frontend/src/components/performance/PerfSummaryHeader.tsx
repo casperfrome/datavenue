@@ -1,402 +1,301 @@
 import {
+  AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
   ChevronDown,
   ChevronRight,
   Clock,
   Cpu,
-  ExternalLink,
   GitCompareArrows,
+  Radar,
   RefreshCw,
+  ShieldAlert,
   TrendingUp,
 } from 'lucide-react'
 import { useMemo, useState } from 'react'
-import type { PerfOnlineHistory, PerfRunDetail } from '../../api'
+import type { PerfDiagnostic, PerfOnlineHistory, PerfRunDetail } from '../../api'
 import EChart, { type MonitorChartOption } from '../monitor/EChart'
-import { fmtMs, fmtSec, scoreTone } from './perfFormat'
+import PerfMetricHelp from './PerfMetricHelp'
+import { fmtCpuHours, fmtMs, fmtSec, scoreTone } from './perfFormat'
 
 interface Props {
   run: PerfRunDetail
   online: PerfOnlineHistory | null | undefined
   computeStepCount: number
+  globalDiags: PerfDiagnostic[]
   refreshingOnline?: boolean
   onRefreshOnline?: () => void
-  onJumpStep?: (stepId: string | null) => void
+  onJumpProbe?: () => void
 }
 
 export default function PerfSummaryHeader({
   run,
   online,
   computeStepCount,
+  globalDiags,
   refreshingOnline,
   onRefreshOnline,
+  onJumpProbe,
 }: Props) {
-  const [drawer, setDrawer] = useState<'none' | 'trend' | 'diff'>('none')
+  const [drawer, setDrawer] = useState<'none' | 'trend' | 'diff' | 'global'>('none')
 
   const tone = scoreTone(run.riskScore)
   const highCnt = run.riskCounts?.high ?? 0
   const medCnt = run.riskCounts?.medium ?? 0
-  const infoCnt = run.riskCounts?.info ?? 0
-  const probeDoneCnt = (run.probeResults || []).filter((p) => p.status === 'ok').length
   const runDiff = run.diff
+  const fp = online?.latestErrorFingerprint
 
-  const subScoreItems = useMemo(() => {
-    const s = run.subScores
-    if (!s || s.planStructure == null) return []
-    return [
-      { key: 'planStructure', label: '计划结构', val: s.planStructure },
-      { key: 'skewRisk', label: '倾斜/发散', val: s.skewRisk ?? 100 },
-      { key: 'shuffleScan', label: 'Shuffle/扫描', val: s.shuffleScan ?? 100 },
-      { key: 'onlineHealth', label: '线上实况', val: s.onlineHealth ?? null },
-    ]
-  }, [run.subScores])
-
-  const inputScopeBrief = useMemo(() => {
-    if (run.mode === 'explain') {
-      return run.chainPlan?.scaleAdjusted ? '0 数据 · 真实规模还原' : '0 数据 · 静态空表'
-    }
-    const fullCnt = run.inputSources.filter((s) => s.sourceType === 'monitor_full').length
-    const smpCnt = run.inputSources.filter((s) => s.sourceType === 'sample').length
-    const parts = []
-    if (fullCnt > 0) parts.push(`${fullCnt} 完整`)
-    if (smpCnt > 0) parts.push(`${smpCnt} 抽样`)
-    const base = parts.length ? parts.join(' + ') : '本机实跑'
-    return `${base} · 内存缓存零落盘`
-  }, [run.mode, run.inputSources, run.chainPlan?.scaleAdjusted])
-
-  const primarySkewRatio = useMemo(() => {
-    const chainSkew = run.sparkUi?.chainSummary?.maxSkewRatio
-    if (chainSkew != null && (run.sparkUi?.chainSummary?.stageCount ?? 0) > 0) {
-      return chainSkew
-    }
-    return run.sparkUi?.summary?.maxSkewRatio ?? 1
-  }, [run.sparkUi])
-
-  const stepSkewRatio = run.sparkUi?.stepSummary?.maxSkewRatio
+  const effOnlineSec = online?.p90ExecSec ?? online?.avgExecSec ?? online?.avgDurationSec ?? null
 
   const onlineTrendOption = useMemo<MonitorChartOption | null>(() => {
-    const runs = (online?.runs || []).filter((r) => (r.execSec ?? r.durationSec) != null)
-    if (runs.length < 2) return null
+    if (!online?.available || !online.runs?.length) return null
+    const runs = online.runs
     return {
       tooltip: {
         trigger: 'axis',
         formatter: (params: unknown) => {
-          const p = Array.isArray(params) ? params[0] : params
-          const idx = (p as { dataIndex?: number })?.dataIndex ?? 0
+          const list = Array.isArray(params) ? params : []
+          const idx = (list[0] as { dataIndex?: number } | undefined)?.dataIndex ?? 0
           const row = runs[idx]
           if (!row) return ''
-          const execVal = row.execSec ?? row.durationSec
-          return (
-            `${row.submitTime?.slice(5, 16) ?? ''}（${row.status ?? ''}）<br/>纯执行耗时：<b>${fmtSec(execVal)}</b>` +
-            (row.queueSec != null ? `<br/>排队等待：${fmtSec(row.queueSec)}` : '') +
-            (row.parallelism != null ? `<br/>平均并行度：${row.parallelism.toFixed(1)} 核` : '') +
-            (row.cpuTimeSec != null ? `<br/>CPU 核时：${fmtSec(row.cpuTimeSec)}` : '')
-          )
+          const lines = [
+            `<b>${(row.submitTime || '').slice(0, 16)}</b>（${row.status || '—'}）`,
+            `纯执行：<b>${fmtSec(row.execSec ?? row.durationSec)}</b>`,
+            `排队等待：${fmtSec(row.queueSec)}`,
+          ]
+          if (row.parallelism != null) lines.push(`平均并行：${row.parallelism.toFixed(1)} 核`)
+          if (row.errorFingerprint?.label) lines.push(`报错指纹：<b>${row.errorFingerprint.label}</b>`)
+          return lines.join('<br/>')
         },
       },
-      grid: { left: 42, right: 14, top: 10, bottom: 22 },
-      xAxis: { type: 'category', data: runs.map((r) => r.submitTime?.slice(5, 10) ?? ''), axisLabel: { fontSize: 10.5 } },
-      yAxis: { type: 'value', axisLabel: { fontSize: 10.5, formatter: '{value}s' }, splitNumber: 3 },
+      legend: { data: ['纯执行(秒)', '排队等待(秒)'], right: 8, top: 0, textStyle: { fontSize: 11 } },
+      grid: { left: 46, right: 16, top: 28, bottom: 26 },
+      xAxis: {
+        type: 'category',
+        data: runs.map((r) => (r.submitTime || '').slice(5, 16)),
+        axisLabel: { fontSize: 10.5 },
+      },
+      yAxis: { type: 'value', name: '秒', nameTextStyle: { fontSize: 10.5 }, axisLabel: { fontSize: 10.5 } },
       series: [
         {
-          type: 'line',
-          smooth: true,
-          symbolSize: 5,
-          data: runs.map((r) => r.execSec ?? r.durationSec),
-          lineStyle: { width: 2, color: '#2563eb' },
-          areaStyle: { color: 'rgba(37, 99, 235, 0.08)' },
+          name: '纯执行(秒)',
+          type: 'bar',
+          stack: 'time',
+          barMaxWidth: 20,
+          itemStyle: { color: '#2563eb' },
+          data: runs.map((r) => Math.round(r.execSec ?? r.durationSec ?? 0)),
+        },
+        {
+          name: '排队等待(秒)',
+          type: 'bar',
+          stack: 'time',
+          barMaxWidth: 20,
+          itemStyle: { color: '#f59e0b' },
+          data: runs.map((r) => Math.round(r.queueSec ?? 0)),
         },
       ],
-    }
+    } as MonitorChartOption
   }, [online])
 
-  const toggleDrawer = (target: 'trend' | 'diff') => {
+  const toggleDrawer = (target: 'trend' | 'diff' | 'global') => {
     setDrawer((prev) => (prev === target ? 'none' : target))
   }
 
-  const unstableCnt = (online?.failedCount ?? 0) + (online?.canceledCount ?? 0)
-  const lowParallel =
-    online?.avgParallelism != null && (online.avgExecSec ?? 0) >= 300 && online.avgParallelism <= 4
-
   return (
-    <div className={'perf-summary-card ' + tone}>
-      <div className="perf-summary-grid">
-        {/* Left: Score + Headline + Compact 4D bars */}
-        <div className="perf-summary-left">
-          <div className="perf-summary-top">
-            <div className={'perf-score-ring compact ' + tone}>
-              <span className="perf-score-num">{run.riskScore}</span>
-              <span className="perf-score-sub">健康分</span>
-            </div>
-            <div className="perf-summary-copy">
-              <div className="perf-summary-meta">
-                <span className="perf-mode-tag">
-                  {run.mode === 'profile' ? '实跑剖析' : 'EXPLAIN 体检'}
-                </span>
-                {run.chainPlan?.scaleAdjusted && (
-                  <span className="perf-mode-tag accent" title="已按观远真实表行数关闭大表误广播，还原真实 SortMergeJoin">
-                    真实规模
-                  </span>
-                )}
-                {probeDoneCnt > 0 && (
-                  <span className="perf-mode-tag ok">已测 {probeDoneCnt} 探针</span>
-                )}
-                <span className="perf-severity-inline">
-                  {highCnt > 0 && <b className="sev-bad">高危 {highCnt}</b>}
-                  {medCnt > 0 && <b className="sev-warn">警告 {medCnt}</b>}
-                  {infoCnt > 0 && <span className="muted">提示 {infoCnt}</span>}
-                  {highCnt === 0 && medCnt === 0 && <b className="sev-ok">无高危/警告</b>}
-                </span>
-                <span className="muted small" style={{ marginLeft: 'auto', fontVariantNumeric: 'tabular-nums' }}>
-                  {(run.finishedAt ?? run.startedAt).slice(5, 16).replace('T', ' ')}
-                </span>
-              </div>
-              <div className="perf-summary-headline">{run.headline || '分析已完成'}</div>
-            </div>
-          </div>
-
-          {subScoreItems.length > 0 && (
-            <div className="perf-subscores compact">
-              {subScoreItems.map((it) => {
-                const subTone = it.val == null ? 'good' : scoreTone(it.val)
-                return (
-                  <div key={it.key} className="perf-subscore-cell">
-                    <div className="perf-subscore-row">
-                      <span>{it.label}</span>
-                      <strong
-                        style={{
-                          color:
-                            it.val == null
-                              ? 'var(--muted)'
-                              : subTone === 'bad'
-                                ? '#dc2626'
-                                : subTone === 'warn'
-                                  ? '#d97706'
-                                  : '#16a34a',
-                        }}
-                      >
-                        {it.val == null ? '—' : it.val}
-                      </strong>
-                    </div>
-                    <div className="perf-subscore-track">
-                      <div
-                        className={'perf-subscore-fill ' + subTone}
-                        style={{ width: `${it.val == null ? 0 : Math.max(4, it.val)}%` }}
-                      />
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          )}
-        </div>
-
-        {/* Right: Online Reality + Local Spark Metrics */}
-        <div className="perf-summary-right">
-          {/* Online Block */}
-          <div className="perf-summary-block">
-            <div className="perf-summary-block-head">
-              <span className="perf-summary-block-title">
-                <Clock size={12} className="muted" />
-                观远线上（近 {online?.days ?? 14} 天）
-                {online?.triage && (
-                  <span
-                    className={'perf-triage-tag ' + online.triage.tone}
-                    title={online.triage.detail}
-                  >
-                    {online.triage.label}
-                  </span>
-                )}
+    <div className="perf-funnel-head">
+      {/* Main plain-language conclusion card */}
+      <div className="perf-conclusion-card">
+        <div className="perf-conclusion-left">
+          <div className="perf-conclusion-top">
+            <span className={'perf-score-pill ' + tone} title="综合健康分（0–100，按表规模加权四维评分）">
+              {run.riskScore} 分
+            </span>
+            <span className="perf-mode-tag">
+              {run.mode === 'profile' ? '实跑深度剖析' : '极速体检 EXPLAIN'} · #{run.id}
+            </span>
+            {run.chainPlan?.scaleAdjusted && (
+              <span className="perf-mode-tag accent" title="已按观远真实表行数关闭大表误广播，还原真实 SortMergeJoin">
+                真实规模防误广播
               </span>
-              {onRefreshOnline && (
-                <button
-                  type="button"
-                  className="perf-mini-btn"
-                  disabled={refreshingOnline}
-                  onClick={onRefreshOnline}
-                  title="刷新观远线上最近运行耗时"
-                >
-                  <RefreshCw size={11} className={refreshingOnline ? 'spin' : ''} />
-                  刷新
-                </button>
-              )}
-            </div>
+            )}
+            {highCnt > 0 && <span className="perf-pill bad">高危 {highCnt}</span>}
+            {medCnt > 0 && <span className="perf-pill warn">警告 {medCnt}</span>}
+            {highCnt === 0 && medCnt === 0 && <span className="perf-pill ok">无高危风险</span>}
 
-            {online?.available && online.latest ? (
-              <>
-                <div className="perf-kv-row">
-                  <div className="perf-kv">
-                    <span className="k">纯执行均 / 峰</span>
-                    <span className="v">
-                      {fmtSec(online.avgExecSec ?? online.avgDurationSec)} / {fmtSec(online.maxExecSec ?? online.maxDurationSec)}
-                    </span>
-                  </div>
-                  <div className="perf-kv">
-                    <span className="k">排队占比</span>
-                    <span className="v">
-                      {fmtSec(online.avgQueueSec ?? online.latest.queueSec)}
-                      {online.avgQueueRatio != null ? ` (${Math.round(online.avgQueueRatio * 100)}%)` : ''}
-                    </span>
-                  </div>
-                  <div className="perf-kv">
-                    <span className="k">平均并行度</span>
-                    <span className="v" style={{ color: lowParallel ? '#dc2626' : undefined }}>
-                      {online.avgParallelism != null ? `${online.avgParallelism.toFixed(1)} 核` : '—'}
-                    </span>
-                  </div>
-                  <div className="perf-kv">
-                    <span className="k">成功 / 异常</span>
-                    <span className="v">
-                      {online.successCount ?? online.runs.length}
-                      {unstableCnt > 0 && <span style={{ color: '#dc2626' }}> / {unstableCnt}</span>}
-                    </span>
-                  </div>
-                </div>
-                {online.triage?.detail && (
-                  <div className="perf-summary-triage-line" title={online.triage.detail}>
-                    {online.triage.detail}
-                  </div>
+            {runDiff && (
+              <button
+                type="button"
+                className={'perf-inline-toggle' + (drawer === 'diff' ? ' on' : '')}
+                onClick={() => toggleDrawer('diff')}
+                title={`对比上一次报告 #${runDiff.prevRunId}`}
+              >
+                <GitCompareArrows size={12} />
+                较 #{runDiff.prevRunId}
+                {runDiff.scoreDelta !== 0 ? (
+                  <b style={{ color: runDiff.scoreDelta > 0 ? '#16a34a' : '#dc2626' }}>
+                    {runDiff.scoreDelta > 0 ? <ArrowUpRight size={12} style={{ verticalAlign: -2 }} /> : <ArrowDownRight size={12} style={{ verticalAlign: -2 }} />}
+                    {runDiff.scoreDelta > 0 ? `+${runDiff.scoreDelta}` : runDiff.scoreDelta}
+                  </b>
+                ) : (
+                  <span>持平</span>
                 )}
-              </>
-            ) : (
-              <div className="muted small" style={{ padding: '2px 0' }}>
-                {online?.error || '近 14 天未查到观远线上运行记录'}
-              </div>
+              </button>
             )}
           </div>
 
-          {/* Local Spark Block */}
-          <div className="perf-summary-block local">
-            <div className="perf-summary-block-head">
-              <span className="perf-summary-block-title">
-                <Cpu size={12} className="muted" />
-                本机剖析 · <span className="muted" style={{ fontWeight: 400 }}>{inputScopeBrief}</span>
-              </span>
-              {run.sparkUi?.available && run.sparkUi.uiUrl && (
-                <a
-                  href={run.sparkUi.uiUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="perf-mini-btn"
-                  style={{ textDecoration: 'none' }}
-                >
-                  <ExternalLink size={10} />Spark UI
-                </a>
-              )}
-            </div>
-            <div className="perf-kv-row">
-              {run.chainPlan?.chainDurationMs != null && (
-                <div className="perf-kv" title="整链 TEMP VIEW + 全列校验仿真耗时（贴近观远单次执行）">
-                  <span className="k">整链实跑</span>
-                  <span className="v">{fmtMs(run.chainPlan.chainDurationMs)}</span>
-                </div>
-              )}
-              <div
-                className="perf-kv"
-                title={
-                  run.mode === 'profile'
-                    ? '单会话内存缓存分步隔离实跑耗时合计（用于定位单步瓶颈）'
-                    : '0 数据 EXPLAIN 体检总耗时'
-                }
-              >
-                <span className="k">{run.mode === 'profile' ? '分步合计' : '体检耗时'}</span>
-                <span className="v">{fmtMs(run.mode === 'profile' ? run.totalLocalMs : run.elapsedMs)}</span>
-              </div>
-              <div className="perf-kv">
-                <span className="k">计算步骤</span>
-                <span className="v">{computeStepCount} 步</span>
-              </div>
-              {run.mode === 'profile' && (
-                <div
-                  className="perf-kv"
-                  title={
-                    stepSkewRatio != null && stepSkewRatio !== primarySkewRatio
-                      ? `整链倾斜 ${primarySkewRatio.toFixed(1)}x · 分步最大倾斜 ${stepSkewRatio.toFixed(1)}x`
-                      : '整链仿真最大 Task 耗时倾斜比（Max / Median）'
-                  }
-                >
-                  <span className="k">整链倾斜比</span>
-                  <span
-                    className="v"
-                    style={{ color: primarySkewRatio >= 3 ? '#dc2626' : undefined }}
-                  >
-                    {primarySkewRatio.toFixed(1)}x
+          <div className="perf-conclusion-headline">
+            {run.headline || '分析完成，请在下方瀑布条点击最重步骤查看原因与改法。'}
+          </div>
+
+          {/* Compact plain metrics strip */}
+          <div className="perf-conclusion-metrics">
+            {online?.available && (online.runCount || online.runs?.length) ? (
+              <>
+                <span className="perf-kv-pill">
+                  <Clock size={12} className="muted" />
+                  线上 P90 <b>{fmtSec(effOnlineSec)}</b>
+                  {online.volatilityRatio != null && online.volatilityRatio >= 2.2 && (
+                    <span className="perf-mini-tag warn">波动 {online.volatilityRatio}x</span>
+                  )}
+                  <PerfMetricHelp helpKey="p90_volatility" />
+                </span>
+                {online.totalCpuTimeSec != null && online.totalCpuTimeSec > 0 && (
+                  <span className="perf-kv-pill">
+                    <Cpu size={12} className="muted" />
+                    近{online.days}天 <b>{fmtCpuHours(online.totalCpuTimeSec)}</b>
+                    <span className="muted">({online.runCount ?? online.runs.length}次)</span>
+                    <PerfMetricHelp helpKey="total_cpu" />
                   </span>
-                </div>
+                )}
+                {online.avgParallelism != null && (
+                  <span className="perf-kv-pill">
+                    并行 <b style={{ color: online.avgParallelism <= 4 && (effOnlineSec || 0) >= 300 ? '#dc2626' : undefined }}>{online.avgParallelism.toFixed(1)} 核</b>
+                    <PerfMetricHelp helpKey="parallelism" />
+                  </span>
+                )}
+                {online.avgQueueRatio != null && online.avgQueueRatio >= 0.15 && (
+                  <span className="perf-kv-pill">
+                    排队 <b style={{ color: online.avgQueueRatio >= 0.3 ? '#d97706' : undefined }}>{(online.avgQueueRatio * 100).toFixed(0)}%</b>
+                    <PerfMetricHelp helpKey="queue_ratio" />
+                  </span>
+                )}
+                {online.triage && online.triage.kind !== 'healthy' && (
+                  <span className={'perf-pill ' + (online.triage.tone === 'info' ? 'sample' : online.triage.tone)} title={online.triage.detail}>
+                    {online.triage.label}
+                  </span>
+                )}
+              </>
+            ) : (
+              <span className="perf-kv-pill muted">
+                <Clock size={12} /> 暂无观远近期运行记录
+              </span>
+            )}
+
+            <span className="perf-kv-pill">
+              {run.mode === 'profile' ? (
+                <>
+                  本地复跑 <b>{fmtMs(run.chainPlan?.chainDurationMs ?? run.totalLocalMs)}</b>
+                  <span className="muted">({computeStepCount} 步)</span>
+                </>
+              ) : (
+                <>共 <b>{computeStepCount}</b> 个计算步骤</>
+              )}
+            </span>
+
+            <div className="perf-conclusion-links">
+              {onlineTrendOption && (
+                <button
+                  type="button"
+                  className={'perf-inline-toggle' + (drawer === 'trend' ? ' on' : '')}
+                  onClick={() => toggleDrawer('trend')}
+                >
+                  <TrendingUp size={12} />
+                  线上趋势
+                  {drawer === 'trend' ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                </button>
+              )}
+              {globalDiags.length > 0 && (
+                <button
+                  type="button"
+                  className={'perf-inline-toggle' + (drawer === 'global' ? ' on' : '')}
+                  onClick={() => toggleDrawer('global')}
+                >
+                  <ShieldAlert size={12} />
+                  全局与调度建议 ({globalDiags.length})
+                  {drawer === 'global' ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                </button>
+              )}
+              {onRefreshOnline && (
+                <button
+                  type="button"
+                  className="perf-inline-toggle"
+                  disabled={refreshingOnline}
+                  onClick={onRefreshOnline}
+                  title="刷新该 ETL 的观远线上运行记录与失败报错指纹"
+                >
+                  <RefreshCw size={11} className={refreshingOnline ? 'spin' : ''} />
+                  刷新线上
+                </button>
               )}
             </div>
           </div>
         </div>
       </div>
 
-      {/* Collapsible Footer Bar: Trend & Diff (collapsed by default to keep above-the-fold crisp) */}
-      {(onlineTrendOption || runDiff) && (
-        <div className="perf-summary-footer">
-          {runDiff && (
-            <button
-              type="button"
-              className={'perf-drawer-trigger' + (drawer === 'diff' ? ' on' : '')}
-              onClick={() => toggleDrawer('diff')}
-            >
-              {drawer === 'diff' ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-              <GitCompareArrows size={12} />
-              <span>对比 #{runDiff.prevRunId}</span>
-              <strong
-                style={{
-                  color: runDiff.scoreDelta > 0 ? '#16a34a' : runDiff.scoreDelta < 0 ? '#dc2626' : 'var(--muted)',
-                }}
-              >
-                {runDiff.scoreDelta > 0 ? <ArrowUpRight size={11} style={{ verticalAlign: -1 }} /> : null}
-                {runDiff.scoreDelta < 0 ? <ArrowDownRight size={11} style={{ verticalAlign: -1 }} /> : null}
-                {runDiff.prevScore}→{run.riskScore} ({runDiff.scoreDelta > 0 ? `+${runDiff.scoreDelta}` : runDiff.scoreDelta})
-              </strong>
-              {runDiff.resolvedCount > 0 && <span className="sev-ok">消除 {runDiff.resolvedCount}</span>}
-              {runDiff.newCount > 0 && <span className="sev-warn">新增 {runDiff.newCount}</span>}
-            </button>
-          )}
-
-          {onlineTrendOption && (
-            <button
-              type="button"
-              className={'perf-drawer-trigger' + (drawer === 'trend' ? ' on' : '')}
-              onClick={() => toggleDrawer('trend')}
-            >
-              {drawer === 'trend' ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-              <TrendingUp size={12} />
-              <span>近 {online?.days ?? 14} 天耗时趋势 ({online?.runs.length ?? 0} 次)</span>
-            </button>
-          )}
-
-          {online?.latest && (
-            <span className="muted small" style={{ marginLeft: 'auto', fontVariantNumeric: 'tabular-nums' }}>
-              最近线上：{online.latest.submitTime?.slice(5, 16).replace('T', ' ') ?? '—'}（{online.latest.status} · {fmtSec(online.latest.execSec ?? online.latest.durationSec)}）
-            </span>
-          )}
+      {/* Prominent Job-Engine Error Fingerprint alert banner if recent failures matched */}
+      {fp && (
+        <div className={'perf-fp-banner ' + fp.tone}>
+          <div className="perf-fp-banner-head">
+            <AlertTriangle size={14} />
+            <b>近期线上失败命中报错指纹：{fp.label}</b>
+            <PerfMetricHelp helpKey="error_fingerprint" />
+            {fp.submitTime && <span className="small muted">（发生于 {fp.submitTime.slice(0, 16)}）</span>}
+            {fp.probeAction && onJumpProbe && (
+              <button type="button" className="btn primary" style={{ marginLeft: 'auto' }} onClick={onJumpProbe}>
+                <Radar size={12} />去跑线上探针核查重复键
+              </button>
+            )}
+          </div>
+          <div className="small" style={{ marginTop: 4, lineHeight: 1.55 }}>
+            <div><b>原因：</b>{fp.cause}</div>
+            <div><b>建议：</b>{fp.suggestion}</div>
+            {fp.rawMessage && (
+              <div className="perf-fp-raw-line" title={fp.rawMessage}>
+                原始日志：{fp.rawMessage}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
+      {/* Collapsible Drawer A: Online Trend Chart */}
       {drawer === 'trend' && onlineTrendOption && (
-        <div className="perf-summary-drawer">
-          <EChart option={onlineTrendOption} height={116} />
+        <div className="perf-sub-drawer">
+          <div className="perf-sub-drawer-head">
+            <span>近 {online?.days ?? 14} 天观远线上纯执行 vs 排队等待趋势</span>
+            {online?.triage?.detail && <span className="small muted">{online.triage.detail}</span>}
+          </div>
+          <EChart option={onlineTrendOption} height={175} />
         </div>
       )}
 
+      {/* Collapsible Drawer B: Diff vs Previous Run */}
       {drawer === 'diff' && runDiff && (
-        <div className="perf-summary-drawer">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
-            <span className="small muted">
-              上次报告 #{runDiff.prevRunId}（{runDiff.prevFinishedAt?.slice(0, 16).replace('T', ' ') ?? '—'}）
-            </span>
-            {Object.entries(runDiff.operatorDeltas || {})
-              .slice(0, 5)
-              .map(([op, d]) => (
-                <span key={op} className="perf-meta-tag">
-                  {op}: {d.before}→{d.after} ({d.delta > 0 ? `+${d.delta}` : d.delta})
+        <div className="perf-sub-drawer">
+          <div className="perf-sub-drawer-head">
+            <span>较上次报告 #{runDiff.prevRunId}（{runDiff.prevMode === 'profile' ? '实跑' : 'EXPLAIN'} · {runDiff.prevScore} 分）变化对照</span>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {runDiff.onlineExecDeltaSec != null && runDiff.onlineExecDeltaSec !== 0 && (
+                <span className="perf-mini-tag">
+                  线上 P90 {runDiff.onlineExecDeltaSec > 0 ? `+${fmtSec(runDiff.onlineExecDeltaSec)}` : `-${fmtSec(Math.abs(runDiff.onlineExecDeltaSec))}`}
+                </span>
+              )}
+              {Object.entries(runDiff.operatorDeltas || {}).map(([op, d]) => (
+                <span key={op} className="perf-mini-tag">
+                  {op}: {d.before}→{d.after}
                 </span>
               ))}
-            {runDiff.versionUpgraded && (
-              <span className="perf-mode-tag accent">评分口径已升级</span>
-            )}
+            </div>
           </div>
           <div className="perf-diff-grid">
             <div>
@@ -406,13 +305,9 @@ export default function PerfSummaryHeader({
               {runDiff.resolvedIssues.length === 0 ? (
                 <div className="small muted">无</div>
               ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                  {runDiff.resolvedIssues.map((it, idx) => (
-                    <div key={idx} className="small">
-                      · <span className="muted">[{it.stepName}]</span> {it.title}
-                    </div>
-                  ))}
-                </div>
+                runDiff.resolvedIssues.map((it, idx) => (
+                  <div key={idx} className="small">· <span className="muted">[{it.stepName}]</span> {it.title}</div>
+                ))
               )}
             </div>
             <div>
@@ -422,15 +317,34 @@ export default function PerfSummaryHeader({
               {runDiff.newIssues.length === 0 ? (
                 <div className="small muted">无</div>
               ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                  {runDiff.newIssues.map((it, idx) => (
-                    <div key={idx} className="small">
-                      · <span className="muted">[{it.stepName}]</span> {it.title}
-                    </div>
-                  ))}
-                </div>
+                runDiff.newIssues.map((it, idx) => (
+                  <div key={idx} className="small">· <span className="muted">[{it.stepName}]</span> {it.title}</div>
+                ))
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Collapsible Drawer C: Global / Schedule / Topology Diagnostics */}
+      {drawer === 'global' && globalDiags.length > 0 && (
+        <div className="perf-sub-drawer">
+          <div className="perf-sub-drawer-head">
+            <span>全局拓扑、调度策略与线上归因建议（{globalDiags.length} 项）</span>
+          </div>
+          <div className="perf-global-diag-list">
+            {globalDiags.map((d, idx) => (
+              <div key={`${d.code}-${idx}`} className={'perf-diag-mini sev-' + d.severity}>
+                <div className="perf-diag-mini-head">
+                  <span className={'perf-pill ' + (d.severity === 'high' ? 'bad' : d.severity === 'medium' ? 'warn' : 'info')}>
+                    {d.severity === 'high' ? '高危' : d.severity === 'medium' ? '警告' : '提示'}
+                  </span>
+                  <b>{d.title}</b>
+                </div>
+                <div className="small" style={{ marginTop: 4 }}>{d.plainExplanation}</div>
+                <div className="small perf-advice-line">建议：{d.suggestion}</div>
+              </div>
+            ))}
           </div>
         </div>
       )}

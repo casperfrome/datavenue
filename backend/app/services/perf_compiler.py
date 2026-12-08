@@ -1025,23 +1025,28 @@ def _compute_online_subscore(online_stats: dict[str, Any] | None) -> int | None:
     if not isinstance(online_stats, dict) or not online_stats.get("available"):
         return None
     runs = online_stats.get("runs") or []
-    if not runs:
+    if not runs and not online_stats.get("runCount"):
         return None
     score = 100.0
-    avg_exec = online_stats.get("avgExecSec")
-    if avg_exec is None:
-        avg_exec = online_stats.get("avgDurationSec")
-    if isinstance(avg_exec, (int, float)):
-        if avg_exec >= 3600:
+    eff_exec = online_stats.get("p90ExecSec")
+    if eff_exec is None:
+        eff_exec = online_stats.get("avgExecSec")
+    if eff_exec is None:
+        eff_exec = online_stats.get("avgDurationSec")
+    if isinstance(eff_exec, (int, float)):
+        if eff_exec >= 3600:
             score -= 42
-        elif avg_exec >= 1800:
+        elif eff_exec >= 1800:
             score -= 30
-        elif avg_exec >= 600:
+        elif eff_exec >= 600:
             score -= 18
-        elif avg_exec >= 180:
+        elif eff_exec >= 180:
             score -= 8
+    vol = online_stats.get("volatilityRatio")
+    if isinstance(vol, (int, float)) and isinstance(eff_exec, (int, float)) and eff_exec >= 300 and vol >= 2.5:
+        score -= 6
     avg_par = online_stats.get("avgParallelism")
-    if isinstance(avg_par, (int, float)) and isinstance(avg_exec, (int, float)) and avg_exec >= 300:
+    if isinstance(avg_par, (int, float)) and isinstance(eff_exec, (int, float)) and eff_exec >= 300:
         if avg_par <= 2.5:
             score -= 22
         elif avg_par <= 4.0:
@@ -1055,6 +1060,10 @@ def _compute_online_subscore(online_stats: dict[str, Any] | None) -> int | None:
     avg_q = float(online_stats.get("avgQueueSec") or 0.0)
     if q_ratio >= 0.35 and avg_q >= 180:
         score -= 10
+    rpd = float(online_stats.get("runsPerDay") or 0.0)
+    tot_exec = float(online_stats.get("totalExecSec") or 0.0)
+    if rpd >= 4.0 and tot_exec >= 900:
+        score -= 12 if rpd >= 8.0 else 8
     return max(0, min(100, int(round(score))))
 
 
@@ -1558,8 +1567,9 @@ def diagnose_etl_v2(
 
     # Full-refresh check on massive ETLs
     max_in_rows = max((int(r or 0) for r in input_rows_by_id.values()), default=0)
+    max_in_cols = max((int(s.get("colCount") or 0) for s in input_sources), default=0)
+    outputs_meta = etl_summary.get("outputs") or []
     if max_in_rows >= 10_000_000:
-        outputs_meta = etl_summary.get("outputs") or []
         full_outputs = [
             o["name"]
             for o in outputs_meta
@@ -1578,24 +1588,90 @@ def diagnose_etl_v2(
                 category="plan",
             )
 
-    # 4. Online execution triage diagnostics
+    # Guandata Cloud Patrol structural redline 1: Multi-output coupled ETL (>= 3 outputs)
+    if len(outputs_meta) >= 3:
+        out_names = [str(o.get("name") or o.get("outputDsId") or "") for o in outputs_meta if isinstance(o, dict)]
+        sev_mo = "high" if (len(outputs_meta) >= 5 and max_in_rows >= 5_000_000) else "medium"
+        add(
+            sev_mo,
+            "MULTI_OUTPUT_COUPLED_ETL",
+            f"单 ETL 输出数据集过多（{len(outputs_meta)} 张输出表，存在单点耦合风险）",
+            None,
+            "全局结构",
+            f"同一画布同时产出 {len(outputs_meta)} 张结果表（{'、'.join(out_names[:4])}），任一分支报错或变慢都会连带拖垮全部下游，且无法针对单张结果表独立做错峰调度或增量更新。",
+            "按业务域/更新频次拆分为多个独立 ETL，将公共中间层沉淀为标准 DWD/DWM 数据集后再向下游分发。",
+            evidence=f"输出表数量={len(outputs_meta)}：{', '.join(out_names[:5])}",
+            category="plan",
+            scale_override=max(0.7, step_scale(None)[0]),
+        )
+
+    # Guandata Cloud Patrol structural redline 2: Multi-source + large/wide table complexity
+    unique_input_cnt = len({s.get("datasetId") for s in input_sources if s.get("datasetId")})
+    if unique_input_cnt > 5 and (max_in_rows >= 10_000_000 or max_in_cols >= 50):
+        reasons = [f"输入表 {unique_input_cnt} 张（>5）"]
+        if max_in_rows >= 10_000_000:
+            reasons.append(f"最大输入 {format_rows_cn(max_in_rows)}（≥1000万）")
+        if max_in_cols >= 50:
+            reasons.append(f"宽表 {max_in_cols} 列（≥50列）")
+        sev_cx = "medium" if (max_in_rows >= 10_000_000 and max_in_cols >= 50) else "info"
+        add(
+            sev_cx,
+            "COMPLEX_WIDE_MULTI_SOURCE_ETL",
+            f"多源宽表复杂度超观远建议红线（{' · '.join(reasons)}）",
+            None,
+            "全局结构",
+            "该 ETL 同时命中观远多源高复杂度阈值（输入表 > 5 且含千万级大表或 ≥50 列宽表），会显著拉高任务排队优先级成本与 Shuffle 内存压力。",
+            "先在输入侧立即裁剪无用列（列编辑/显式 SELECT）并前置业务日期过滤，必要时将超长多源画布拆层物化。",
+            evidence="，".join(reasons),
+            category="shuffle",
+        )
+
+    # 4. Online execution triage & Job-Engine error fingerprint diagnostics
     if isinstance(online_stats, dict) and online_stats.get("available"):
         triage = online_stats.get("triage") or {}
         tkind = triage.get("kind")
+        p90_exec = online_stats.get("p90ExecSec")
         avg_exec = online_stats.get("avgExecSec")
+        eff_exec = p90_exec if p90_exec is not None else avg_exec
         avg_par = online_stats.get("avgParallelism")
         q_ratio = online_stats.get("avgQueueRatio")
+        rpd = float(online_stats.get("runsPerDay") or 0.0)
+        tot_exec = float(online_stats.get("totalExecSec") or 0.0)
+        tot_cpu = float(online_stats.get("totalCpuTimeSec") or 0.0)
+        daytime_ratio = float(online_stats.get("daytimePeakRatio") or 0.0)
+        peak_label = str(online_stats.get("peakHoursLabel") or "").strip()
+        latest_fp = online_stats.get("latestErrorFingerprint")
+
+        # 4a. Job-Engine error fingerprint (if recent failures matched)
+        if isinstance(latest_fp, dict) and latest_fp.get("code"):
+            fp_code = str(latest_fp.get("code") or "")
+            fp_cat = str(latest_fp.get("category") or "online")
+            fp_sev = "high" if latest_fp.get("tone") == "bad" else "medium"
+            add(
+                fp_sev,
+                "ONLINE_ERROR_FINGERPRINT",
+                f"【线上报错指纹】{latest_fp.get('label') or fp_code}",
+                None,
+                "观远线上实况",
+                str(latest_fp.get("cause") or "近期线上失败任务命中观远引擎报错指纹。"),
+                str(latest_fp.get("suggestion") or "展开失败运行明细核对原始报错日志。"),
+                evidence=f"指纹={fp_code}" + (f" · 日志：{str(latest_fp.get('rawMessage') or '')[:140]}" if latest_fp.get("rawMessage") else ""),
+                category="online" if fp_cat in ("cluster", "data_error", "timeout", "unknown") else fp_cat,
+                scale_override=1.0,
+                scale_label_override="线上实测",
+            )
+
         if tkind == "skew_or_serial":
-            sev_on = "high" if (avg_exec or 0) >= 1800 else "medium"
+            sev_on = "high" if (eff_exec or 0) >= 1800 else "medium"
             add(
                 sev_on,
                 "ONLINE_LOW_PARALLELISM_SKEW",
                 f"【线上实况】执行久但平均并行度极低（仅 {avg_par:.1f} 核）",
                 None,
                 "观远线上实况",
-                triage.get("detail") or f"近 {online_stats.get('days', 14)} 天平均纯执行 {avg_exec:.0f}s，但平均并行度仅 {avg_par:.1f} 核，高度指向数据倾斜、单分区窗口或嵌套循环瓶颈。",
+                triage.get("detail") or f"近 {online_stats.get('days', 14)} 天 P90 纯执行 {(eff_exec or 0):.0f}s，但平均并行度仅 {avg_par:.1f} 核，高度指向数据倾斜、单分区窗口或嵌套循环瓶颈。",
                 "优先排查报告中标注的「倾斜风险」与「非等值关联」SQL 片段，并用「线上数据探针」验证大表 Join/Window 键空值与热点。",
-                evidence=f"avgExec={avg_exec:.0f}s, avgParallelism={avg_par:.2f} cores",
+                evidence=f"p90Exec={(eff_exec or 0):.0f}s, avgParallelism={avg_par:.2f} cores",
                 category="online",
                 scale_override=1.0,
                 scale_label_override="线上实测",
@@ -1608,13 +1684,14 @@ def diagnose_etl_v2(
                 None,
                 "观远线上实况",
                 triage.get("detail") or "该 ETL 近期多次触发取消/超时或运行失败，已直接影响下游数据产出稳定性。",
-                "结合纯执行耗时与高危诊断优先消除数据倾斜、嵌套循环和重复扫描，必要时拆分超长 ETL 链路。",
+                "结合上方报错指纹与高危片段优先消除发散/倾斜/脏数据，必要时拆分超长 ETL 链路。",
                 evidence=f"failed={online_stats.get('failedCount', 0)}, canceled={online_stats.get('canceledCount', 0)}",
                 category="online",
                 scale_override=1.0,
                 scale_label_override="线上实测",
             )
         elif tkind == "queue_bound":
+            peak_adv = f"平台实测高峰（{peak_label}）" if peak_label else "白天业务高峰"
             add(
                 "medium",
                 "ONLINE_QUEUE_BOUND",
@@ -1622,22 +1699,58 @@ def diagnose_etl_v2(
                 None,
                 "观远线上实况",
                 triage.get("detail") or "该 ETL 总耗时中有较大比例消耗在调度排队，单纯改 SQL 无法消除排队时长。",
-                "建议避开早高峰（07:30–08:30）错峰调度，或梳理上游级联依赖减少无效触发。",
-                evidence=f"avgQueue={online_stats.get('avgQueueSec', 0):.0f}s ({(q_ratio or 0) * 100:.1f}%)",
+                f"建议避开{peak_adv}错峰至夜间低峰（22:00–08:00），或梳理上游级联依赖减少无效触发。",
+                evidence=f"avgQueue={online_stats.get('avgQueueSec', 0):.0f}s ({(q_ratio or 0) * 100:.1f}%)" + (f", 白天占比={daytime_ratio * 100:.0f}%" if daytime_ratio > 0 else ""),
                 category="online",
                 scale_override=1.0,
                 scale_label_override="线上实测",
             )
-        elif tkind == "compute_scan_heavy" and (avg_exec or 0) >= 600:
+        elif tkind == "compute_scan_heavy" and ((eff_exec or 0) >= 600 or tot_cpu >= 14400):
             add(
-                "medium" if (avg_exec or 0) >= 1800 else "info",
+                "medium" if ((eff_exec or 0) >= 1800 or tot_cpu >= 28800) else "info",
                 "ONLINE_HEAVY_COMPUTE",
-                f"【线上实况】高算力大扫描消耗（均值 {avg_exec:.0f}s / {avg_par:.1f} 核）",
+                f"【线上实况】高算力大扫描消耗（P90 {(eff_exec or 0):.0f}s / 周期 {tot_cpu / 3600:.1f} 核时）"
+                if tot_cpu >= 360
+                else f"【线上实况】高算力大扫描消耗（P90 {(eff_exec or 0):.0f}s / {(avg_par or 0):.1f} 核）",
                 None,
                 "观远线上实况",
                 triage.get("detail") or "该 ETL 集群并行度正常但总体扫描和 Shuffle 体量巨大，消耗大量 CPU 核时。",
                 "重点优化大表前置过滤、裁剪宽表列、消除重型 CTE/多分支重复扫描，并评估增量更新改造。",
-                evidence=f"avgExec={avg_exec:.0f}s, avgCpu={online_stats.get('avgCpuTimeSec', 0):.0f}s, avgParallelism={avg_par:.2f}",
+                evidence=f"p90Exec={(eff_exec or 0):.0f}s, totalCpu={tot_cpu:.0f}s, avgParallelism={(avg_par or 0):.2f}",
+                category="online",
+                scale_override=1.0,
+                scale_label_override="线上实测",
+            )
+
+        # 4b. High-frequency / cascade storm (independent of single-run triage!)
+        if tkind == "high_frequency_cascade" or (rpd >= 4.0 and tot_exec >= 1200):
+            add(
+                "medium" if (rpd >= 6.0 or tot_cpu >= 14400) else "info",
+                "ONLINE_HIGH_FREQ_CASCADE",
+                f"【调度高频】日均触发 {rpd:.1f} 次，周期累计执行 {tot_exec / 60:.0f} 分钟",
+                None,
+                "观远线上实况",
+                f"近 {online_stats.get('days', 14)} 天共运行 {online_stats.get('runCount', 0)} 次（日均 {rpd:.1f} 次，超过观远建议的 ≤4 次/天阈值），"
+                f"周期累计消耗 {tot_cpu / 3600:.1f} CPU 核时，属于典型的「高频调度或上游级联风暴」。",
+                "核查是否因多张上游表各自触发级联更新（AFTER_REFRESH）导致同日重复空跑；建议合并为固定 CRON 定时或降低刷新频率。",
+                evidence=f"runsPerDay={rpd:.1f}, runCount={online_stats.get('runCount', 0)}, totalExec={tot_exec:.0f}s, totalCpu={tot_cpu:.0f}s",
+                category="online",
+                scale_override=1.0,
+                scale_label_override="线上实测",
+            )
+
+        # 4c. Dynamic daytime peak scheduling advice for heavy ETLs
+        if ((eff_exec or 0) >= 600 or tot_cpu >= 7200) and daytime_ratio >= 0.65 and tkind != "queue_bound":
+            peak_txt = f"（当前平台实测高峰：{peak_label}）" if peak_label else ""
+            add(
+                "info",
+                "ONLINE_DAYTIME_PEAK_HEAVY",
+                f"【错峰建议】重型任务 {daytime_ratio * 100:.0f}% 运行落在白天时段（08:00–22:00）",
+                None,
+                "观远线上实况",
+                f"该 ETL 单次或累计算力较高，但有 {daytime_ratio * 100:.0f}% 的提交落在白天业务时段{peak_txt}，容易与白天看板查询、其他高频 ETL 互相抢占集群资源。",
+                "若业务无需白天实时更新，建议改排至夜间低峰窗口（22:00–08:00）执行。",
+                evidence=f"daytimePeakRatio={daytime_ratio * 100:.0f}%, peakLabel={peak_label or '08:00–22:00'}",
                 category="online",
                 scale_override=1.0,
                 scale_label_override="线上实测",
@@ -1874,13 +1987,67 @@ def compute_run_diff(current: dict[str, Any], prev: dict[str, Any] | None) -> di
 
     cur_on = current.get("onlineStats") or {}
     prev_on = prev.get("onlineStats") or {}
-    cur_exec = cur_on.get("avgExecSec") if cur_on.get("avgExecSec") is not None else cur_on.get("avgDurationSec")
-    prev_exec = prev_on.get("avgExecSec") if prev_on.get("avgExecSec") is not None else prev_on.get("avgDurationSec")
+    cur_exec = (
+        cur_on.get("p90ExecSec")
+        if cur_on.get("p90ExecSec") is not None
+        else (cur_on.get("avgExecSec") if cur_on.get("avgExecSec") is not None else cur_on.get("avgDurationSec"))
+    )
+    prev_exec = (
+        prev_on.get("p90ExecSec")
+        if prev_on.get("p90ExecSec") is not None
+        else (prev_on.get("avgExecSec") if prev_on.get("avgExecSec") is not None else prev_on.get("avgDurationSec"))
+    )
     online_exec_delta = (
         round(float(cur_exec) - float(prev_exec), 1)
         if isinstance(cur_exec, (int, float)) and isinstance(prev_exec, (int, float))
         else None
     )
+
+    # Per-step duration & share deltas for waterfall bar overlays
+    prev_steps_by_id: dict[str, dict[str, Any]] = {}
+    prev_steps_by_name: dict[str, dict[str, Any]] = {}
+    for ps in prev.get("steps") or []:
+        if ps.get("type") == "INPUT_DATASET":
+            continue
+        if ps.get("id"):
+            prev_steps_by_id[str(ps["id"])] = ps
+        if ps.get("name"):
+            prev_steps_by_name.setdefault(str(ps["name"]), ps)
+
+    step_deltas: list[dict[str, Any]] = []
+    for cs in current.get("steps") or []:
+        if cs.get("type") == "INPUT_DATASET":
+            continue
+        sid = str(cs.get("id") or "")
+        sname = str(cs.get("name") or "")
+        ps = prev_steps_by_id.get(sid) or prev_steps_by_name.get(sname)
+        if not ps:
+            continue
+        cur_ms = cs.get("durationMs")
+        prev_ms = ps.get("durationMs")
+        dur_delta_ms: int | None = None
+        dur_delta_pct: float | None = None
+        if isinstance(cur_ms, (int, float)) and isinstance(prev_ms, (int, float)) and (cur_ms > 0 or prev_ms > 0):
+            dur_delta_ms = int(round(cur_ms - prev_ms))
+            if prev_ms >= 50:
+                dur_delta_pct = round(((cur_ms - prev_ms) / prev_ms) * 100.0, 1)
+        cur_sh = float(cs.get("sharePct") or 0.0)
+        prev_sh = float(ps.get("sharePct") or 0.0)
+        sh_delta = round(cur_sh - prev_sh, 1)
+        step_deltas.append(
+            {
+                "stepId": sid,
+                "seq": int(cs.get("seq") or 0),
+                "stepName": sname,
+                "prevDurationMs": int(prev_ms) if isinstance(prev_ms, (int, float)) else None,
+                "curDurationMs": int(cur_ms) if isinstance(cur_ms, (int, float)) else None,
+                "durationDeltaMs": dur_delta_ms,
+                "durationDeltaPct": dur_delta_pct,
+                "prevSharePct": prev_sh,
+                "curSharePct": cur_sh,
+                "shareDeltaPct": sh_delta,
+            }
+        )
 
     version_upgraded = bool(cur_subs.get("scoreVersion", 1) != prev_subs.get("scoreVersion", 1))
     return {
@@ -1901,5 +2068,6 @@ def compute_run_diff(current: dict[str, Any], prev: dict[str, Any] | None) -> di
         "newCount": len(new_issues),
         "operatorDeltas": op_deltas,
         "onlineExecDeltaSec": online_exec_delta,
+        "stepDeltas": step_deltas,
         "versionUpgraded": version_upgraded,
     }

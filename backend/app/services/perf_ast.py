@@ -831,6 +831,44 @@ def analyze_sql_ast(
                 override_rows=driving_rows or work_rows,
             )
 
+        # Check high-cardinality collect_set / collect_list on large tables (Guandata Job-Engine hard limit)
+        collect_hits: list[tuple[exp.Expr, str]] = []
+        for sel_e in sel.expressions:
+            for node in sel_e.find_all((exp.ArrayUniqueAgg, exp.ArrayAgg, exp.Anonymous)):
+                if isinstance(node, exp.ArrayUniqueAgg):
+                    cname = "collect_set"
+                elif isinstance(node, exp.ArrayAgg):
+                    cname = "collect_list"
+                else:
+                    nm = _func_name_lower(node)
+                    if nm not in ("collect_set", "collect_list"):
+                        continue
+                    cname = nm
+                # Ignore aggregates belonging to nested subqueries
+                parent_sel = node.find_ancestor(exp.Select)
+                if parent_sel is not None and parent_sel is not sel:
+                    continue
+                collect_hits.append((node, cname))
+        if collect_hits:
+            ref_r = max(int(driving_rows or 0), effective_rows)
+            if ref_r >= LARGE_TABLE_ROWS:
+                c_node, c_name = collect_hits[0]
+                sev_col = "high" if ref_r >= 5_000_000 else "medium"
+                add_finding(
+                    "COLLECT_HIGH_CARDINALITY",
+                    sev_col,
+                    "skew",
+                    f"大表使用 `{c_name}()` 聚合，存在单 Task 内存/元素数超限风险",
+                    f"当前输入规模约 {format_rows_cn(ref_r)}，直接调用 `{c_name}()` 会把同组明细全部装入单个内存数组；"
+                    "若分组粒度过粗或存在 NULL/热点键，极易触发观远 Job-Engine `Too many elements in collect_set/collect_list` 报错或 Executor OOM。",
+                    "先在聚合前过滤无效/空值记录、确认分组键不存在超级大组，必要时先去重裁剪或避免对高基数明细做全量数组收集。",
+                    f"`{c_node.sql('spark')[:160]}`（规模约 {format_rows_cn(ref_r)}）",
+                    c_node,
+                    frag_kind="select",
+                    frag_label=f"大表高基数 `{c_name}()` 集合聚合",
+                    override_rows=ref_r,
+                )
+
         # Check WHERE clause for zero-false-positive FUNC_WRAPPED_SCAN_FILTER
         if where_expr is not None:
             for term in _collect_top_and_terms(where_expr.this):

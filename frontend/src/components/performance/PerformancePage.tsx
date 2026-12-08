@@ -1,8 +1,6 @@
 import {
-  Activity,
-  CheckCircle2,
-  Cpu,
   ExternalLink,
+  FolderTree,
   Gauge,
   Loader2,
   PanelLeftOpen,
@@ -28,11 +26,11 @@ import PerfEtlPane, { type PerfPrepareOutcome, type PerfTabMetaUpdate } from './
 import ModalBackdrop from '../ModalBackdrop'
 import ModalDialog from '../ModalDialog'
 import PerfEtlTree, { type PerfFilter } from './PerfEtlTree'
-import PerfOverviewHub from './PerfOverviewHub'
+import PerfUnifiedBoard from './PerfUnifiedBoard'
 import './performance.css'
 
 const PERF_TABS_STORE = 'dv.perf.tabs.v1'
-const PERF_SIDEBAR_STORE = 'dv.perf.sidebar.collapsed.v1'
+const PERF_SIDEBAR_STORE = 'dv.perf.sidebar.collapsed.v2'
 const OVERVIEW_TAB_ID = '__overview__'
 
 interface PerfTab {
@@ -53,11 +51,6 @@ const PRESET_DIRS = [
   { label: '销售业务线', value: '销售业务线' },
   { label: '业务部ETL', value: '业务部ETL' },
 ]
-
-function fmtTime(iso: string | null | undefined): string {
-  if (!iso) return '—'
-  return iso.slice(0, 19).replace('T', ' ')
-}
 
 function fmtRows(n: number | null | undefined): string {
   if (n == null) return '—'
@@ -122,9 +115,10 @@ export default function PerformancePage({ active }: { active: boolean }) {
   const [inputsChanged, setInputsChanged] = useState<{ datasetId: string; seq: number }>({ datasetId: '', seq: 0 })
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try {
-      return localStorage.getItem(PERF_SIDEBAR_STORE) === '1'
+      const stored = localStorage.getItem(PERF_SIDEBAR_STORE)
+      return stored == null ? true : stored === '1'
     } catch {
-      return false
+      return true
     }
   })
 
@@ -555,11 +549,6 @@ export default function PerformancePage({ active }: { active: boolean }) {
   }
   const menuItems = getMenuItems()
 
-  const syncCoverage =
-    syncState && syncState.catalogTotalFlows > 0
-      ? Math.round((syncState.syncedOkCount / syncState.catalogTotalFlows) * 100)
-      : 0
-
   const selectedFlowId = activeTab === OVERVIEW_TAB_ID ? null : activeTab
 
   return (
@@ -597,7 +586,27 @@ export default function PerformancePage({ active }: { active: boolean }) {
       </header>
 
       <div className="perf-shell">
-        {!sidebarCollapsed && (
+        {sidebarCollapsed ? (
+          <aside className="perf-rail" aria-label="展开 ETL 目录树">
+            <button
+              type="button"
+              className="perf-rail-btn"
+              title={`展开左侧观远 ETL 目录树（共 ${etlCounts.total} 个）`}
+              onClick={() => toggleSidebar(false)}
+            >
+              <PanelLeftOpen size={15} />
+            </button>
+            <button
+              type="button"
+              className="perf-rail-btn"
+              title="按目录浏览全部 ETL"
+              onClick={() => toggleSidebar(false)}
+            >
+              <FolderTree size={14} />
+              <span className="perf-rail-count">{etlCounts.total}</span>
+            </button>
+          </aside>
+        ) : (
           <PerfEtlTree
             items={etlItems}
             counts={etlCounts}
@@ -615,22 +624,12 @@ export default function PerformancePage({ active }: { active: boolean }) {
         )}
 
         <div className="perf-work">
-          {/* ---- Fixed Tab Bar (Pinned Overview + Scrollable ETL Tabs) ---- */}
+          {/* ---- Fixed Tab Bar (Pinned Unified Board + Scrollable ETL Tabs) ---- */}
           <div className="sql-tab-bar perf-tab-bar">
             <div className="perf-tab-pinned">
-              {sidebarCollapsed && (
-                <button
-                  type="button"
-                  className="icon-btn perf-sidebar-expand-btn"
-                  title="展开左侧观远 ETL 目录树"
-                  onClick={() => toggleSidebar(false)}
-                >
-                  <PanelLeftOpen size={14} />
-                </button>
-              )}
               <div
                 className={'tab perf-tab-overview' + (activeTab === OVERVIEW_TAB_ID ? ' on' : '')}
-                title="性能分析总览（固定首标签）"
+                title="性能消耗统一主榜（固定首标签）"
                 onClick={() => openFlow(null)}
                 onContextMenu={(e) => {
                   e.preventDefault()
@@ -638,7 +637,7 @@ export default function PerformancePage({ active }: { active: boolean }) {
                 }}
               >
                 <Gauge size={13} />
-                <span className="tab-title">总览</span>
+                <span className="tab-title">性能主榜</span>
               </div>
             </div>
 
@@ -697,65 +696,17 @@ export default function PerformancePage({ active }: { active: boolean }) {
             </div>
           )}
 
-          {/* ---- Pinned Overview Dashboard ---- */}
+          {/* ---- Pinned Unified Ranking Board (Level 1) ---- */}
           <main className="perf-main" hidden={activeTab !== OVERVIEW_TAB_ID}>
-            <div className="perf-banner">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <Gauge size={18} />
-                <div>
-                  <div style={{ fontWeight: 700, fontSize: 13.5 }}>观远 ETL Spark 性能分析中心</div>
-                  <div style={{ fontSize: 12, opacity: 0.88 }}>
-                    线上慢 ETL 巡检榜 + 目录秒级烂分快评锁定目标 → 真实规模 Spark EXPLAIN 与 SQL 行号片段诊断定位病根 → 线上只读轻探针实锤倾斜与发散。
-                  </div>
-                </div>
-              </div>
-              <button
-                type="button"
-                className="btn primary"
-                disabled={isSyncing}
-                onClick={() => setSyncModalOpen(true)}
-              >
-                {isSyncing ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
-                {isSyncing ? `预同步中 ${syncState?.done}/${syncState?.total}` : '预同步观远 ETL'}
-              </button>
-            </div>
-
-            <div className="perf-kpi-grid">
-              <div className="perf-kpi">
-                <span className="perf-kpi-label"><Workflow size={13} />观远 ETL 总数</span>
-                <span className="perf-kpi-val">{(syncState?.catalogTotalFlows ?? etlCounts.total).toLocaleString()}</span>
-                <span className="perf-kpi-sub">来源于目录同步 etl_flows</span>
-              </div>
-              <div className="perf-kpi">
-                <span className="perf-kpi-label"><CheckCircle2 size={13} />已预同步节点图</span>
-                <span className="perf-kpi-val">
-                  {(syncState?.syncedOkCount ?? etlCounts.synced).toLocaleString()}
-                  <span style={{ fontSize: 13, fontWeight: 500, color: 'var(--muted)', marginLeft: 6 }}>({syncCoverage}%)</span>
-                </span>
-                <span className="perf-kpi-sub">最近同步：{fmtTime(syncState?.lastSyncedAt)}</span>
-              </div>
-              <div className="perf-kpi">
-                <span className="perf-kpi-label"><Activity size={13} />已完成性能分析</span>
-                <span className="perf-kpi-val">{overview?.analyzedFlowCount ?? etlCounts.analyzed}</span>
-                <span className="perf-kpi-sub">存在高危项 ETL：{etlCounts.highRisk} 个</span>
-              </div>
-              <div className="perf-kpi">
-                <span className="perf-kpi-label"><Cpu size={13} />本机 Spark & UI</span>
-                <span className="perf-kpi-val" style={{ fontSize: 15 }}>
-                  {overview?.spark.listening ? 'HiveServer2 在线' : '未启动'} · {overview?.sparkUi.available ? 'UI 4040 在线' : 'UI 离线'}
-                </span>
-                <span className="perf-kpi-sub">
-                  常用表快照 {overview?.spark.snapshotCount ?? 0} 张 · 隔离样本 {overview?.spark.sampleCount ?? 0} 张
-                </span>
-              </div>
-            </div>
-
-            <PerfOverviewHub
-              active={active && activeTab === OVERVIEW_TAB_ID}
+            <PerfUnifiedBoard
               overview={overview}
-              onOpenFlow={(flowId, opts) => openFlow(flowId, opts)}
-              onRefreshAll={refreshAllSummary}
-              onNotice={setNotice}
+              etlCounts={etlCounts}
+              active={active && activeTab === OVERVIEW_TAB_ID}
+              onOpenEtl={(flowId, title, dirPath, runId) =>
+                openFlow(flowId, { title, dirPath, runId })
+              }
+              onOpenSyncModal={() => setSyncModalOpen(true)}
+              onDataChanged={refreshAllSummary}
             />
           </main>
 

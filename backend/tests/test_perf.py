@@ -1630,3 +1630,352 @@ def test_profile_real_scale_broadcast_partial_failure_and_explain_single_drop_db
 
 
 
+
+
+def test_p90_total_cpu_hourly_peak_and_error_fingerprints():
+    from backend.app.services.perf_online import (
+        analyze_online_runs,
+        build_hourly_profile,
+        classify_online_triage,
+        match_job_engine_error,
+        percentile,
+    )
+
+    assert percentile([10, 20, 30, 40, 100], 0.5) == 30.0
+    assert percentile([10, 20, 30, 40, 100], 0.9) == 76.0
+
+    # Job-Engine error fingerprint coverage
+    assert match_job_engine_error("Job Cancelled due to numRows limit (5000000000)")["code"] == "NUM_ROWS_LIMIT"
+    assert match_job_engine_error("Job Cancelled due to numRows limit")["probeAction"] is True
+    assert match_job_engine_error("Job Cancelled due to shuffle bytes limit: 210GB")["code"] == "SHUFFLE_BYTES_LIMIT"
+    assert match_job_engine_error("Too many elements in collect_set or collect_list")["code"] == "COLLECT_TOO_MANY_ELEMENTS"
+    assert match_job_engine_error("Illegal sequence boundaries: start > end")["code"] == "DATA_OR_EXPR_LOGIC_ERROR"
+    assert match_job_engine_error("java.lang.ArithmeticException: long overflow")["code"] == "DATA_OR_EXPR_LOGIC_ERROR"
+    assert match_job_engine_error("Unable to acquire 65536 bytes of memory, got 0")["code"] == "CLUSTER_MEM_OR_DISK_OOM"
+    assert match_job_engine_error("No space left on device")["code"] == "CLUSTER_MEM_OR_DISK_OOM"
+    assert match_job_engine_error("SparkContext was shut down; engine lost")["code"] == "ENGINE_OR_STORAGE_FAULT"
+    assert match_job_engine_error("", task_status="CANCELED")["code"] == "TIMEOUT_OR_MANUAL_CANCEL"
+
+    # High-frequency cascade triage
+    hf_triage = classify_online_triage(
+        avg_exec_sec=180.0,
+        avg_queue_sec=10.0,
+        avg_queue_ratio=0.05,
+        avg_cpu_sec=540.0,
+        avg_parallelism=3.0,
+        failed_count=0,
+        canceled_count=0,
+        total_count=42,
+        p90_exec_sec=210.0,
+        p50_exec_sec=175.0,
+        total_exec_sec=7560.0,
+        total_cpu_sec=22680.0,
+        runs_per_day=6.0,
+    )
+    assert hf_triage["kind"] == "high_frequency_cascade"
+
+    # Hourly profile & dynamic peak detection
+    sample_runs = [
+        {"submitHour": 8, "status": "FINISHED", "queueSec": 360.0, "queueRatio": 0.4, "execSec": 540.0, "cpuTimeSec": 2160.0},
+        {"submitHour": 8, "status": "FINISHED", "queueSec": 420.0, "queueRatio": 0.45, "execSec": 500.0, "cpuTimeSec": 2000.0},
+        {"submitHour": 9, "status": "FAILED", "queueSec": 300.0, "queueRatio": 0.35, "execSec": 550.0, "cpuTimeSec": 1800.0},
+        {"submitHour": 2, "status": "FINISHED", "queueSec": 5.0, "queueRatio": 0.02, "execSec": 200.0, "cpuTimeSec": 400.0},
+    ]
+    profile, peak = build_hourly_profile(sample_runs, days=7)
+    assert len(profile) == 24
+    assert 8 in peak["peakHours"]
+    assert peak["totalTasks"] == 4
+    assert peak["totalPlatformCpuHours"] > 1.5
+    assert "08:00" in peak["peakLabel"]
+
+    # analyze_online_runs produces P50/P90, volatility, daytimePeakRatio, totalCpuTimeSec, execTrend
+    raw = [
+        {
+            "taskId": f"t_{i}",
+            "objectId": "flow_vol",
+            "objectName": "波动测试ETL",
+            "taskStatus": "FINISHED",
+            "submitTime": f"2026-12-0{i + 1} 10:00:00",
+            "runningTime": f"2026-12-0{i + 1} 10:00:10",
+            "finishedTime": f"2026-12-0{i + 1} 10:{(45 if i == 4 else 2):02d}:10",
+            "duration": (2710 if i == 4 else 130),
+            "cpuTime": (5400_000 if i == 4 else 260_000),
+        }
+        for i in range(5)
+    ]
+    analyzed = analyze_online_runs(raw, flow_id="flow_vol", flow_name="波动测试ETL", days=7, peak_summary=peak)
+    assert analyzed["p50ExecSec"] == 120.0
+    assert analyzed["p90ExecSec"] > 1000.0
+    assert analyzed["volatilityRatio"] >= 10.0
+    assert analyzed["daytimePeakRatio"] == 1.0
+    assert analyzed["totalCpuTimeSec"] > 6000.0
+    assert len(analyzed["execTrend"]) == 5
+
+
+def test_ast_collect_high_cardinality_compiler_redlines_and_step_diff():
+    from backend.app.services.perf_ast import analyze_sql_ast
+    from backend.app.services.perf_compiler import compute_run_diff, diagnose_etl_v2
+
+    sql = """
+    SELECT
+      user_id,
+      collect_set(order_id) AS orders_set,
+      collect_list(sku_code) AS skus
+    FROM input1
+    GROUP BY user_id
+    """
+    ast_res = analyze_sql_ast(
+        sql,
+        node_type="SQL_SCRIPT",
+        is_output_node=False,
+        column_count=3,
+        volume_info={"workRows": 8_000_000, "estimatedRows": 8_000_000, "upstreamMaxRows": 8_000_000},
+    )
+    codes = {f["code"] for f in ast_res["findings"]}
+    assert "COLLECT_HIGH_CARDINALITY" in codes
+    hit = next(f for f in ast_res["findings"] if f["code"] == "COLLECT_HIGH_CARDINALITY")
+    assert hit["severity"] == "high"
+    assert hit["fragment"] is not None
+
+    # Compiler global redlines + online fingerprint + daytime peak + high-frequency cascade
+    inputs = [
+        {"datasetId": f"ds_{i}", "datasetName": f"表_{i}", "guanRowCount": 15_000_000 if i == 0 else 500_000, "colCount": 65 if i == 0 else 10, "sourceType": "missing"}
+        for i in range(6)
+    ]
+    outputs = [{"name": f"out_{i}", "outputDsId": f"o_{i}", "updateMode": "REPLACE"} for i in range(4)]
+    online = {
+        "available": True,
+        "days": 7,
+        "runCount": 35,
+        "runsPerDay": 5.0,
+        "p50ExecSec": 400.0,
+        "p90ExecSec": 900.0,
+        "avgExecSec": 500.0,
+        "totalExecSec": 17500.0,
+        "totalCpuTimeSec": 35000.0,
+        "avgParallelism": 2.0,
+        "avgQueueSec": 20.0,
+        "avgQueueRatio": 0.04,
+        "daytimePeakRatio": 0.85,
+        "peakHoursLabel": "08:00–10:00",
+        "failedCount": 3,
+        "canceledCount": 0,
+        "unstableRate": 0.086,
+        "latestErrorFingerprint": {
+            "code": "NUM_ROWS_LIMIT",
+            "category": "skew",
+            "label": "行数超上限（>50亿行）",
+            "tone": "bad",
+            "probeAction": True,
+            "cause": "发散超限",
+            "suggestion": "跑探针",
+            "rawMessage": "Job Cancelled due to numRows limit",
+        },
+        "triage": {"kind": "skew_or_serial", "label": "疑似倾斜/单核", "tone": "warn", "detail": "单核慢"},
+        "runs": [{"submitTime": "2026-12-07 09:00:00"}],
+    }
+    diag = diagnose_etl_v2(
+        mode="explain",
+        steps=[{"id": "s1", "seq": 1, "type": "SQL_SCRIPT", "name": "核心关联", "sharePct": 100.0, "plan": {"operatorCounts": {}}, "extendedPlan": {}}],
+        chain_plan={},
+        etl_summary={"nodes": [], "outputs": outputs, "repeatedInputIds": []},
+        input_sources=inputs,
+        online_stats=online,
+    )
+    dcodes = {d["code"] for d in diag["diagnostics"]}
+    assert "MULTI_OUTPUT_COUPLED_ETL" in dcodes
+    assert "COMPLEX_WIDE_MULTI_SOURCE_ETL" in dcodes
+    assert "ONLINE_HIGH_FREQ_CASCADE" in dcodes
+    assert "ONLINE_DAYTIME_PEAK_HEAVY" in dcodes
+    assert "ONLINE_ERROR_FINGERPRINT" in dcodes
+
+    # Step-level diff calculation
+    prev_snap = {
+        "id": 1,
+        "mode": "profile",
+        "status": "done",
+        "riskScore": 40,
+        "riskCounts": {"high": 2, "medium": 1, "info": 0},
+        "subScores": {"planStructure": 50, "skewRisk": 40, "shuffleScan": 50, "onlineHealth": 40, "scoreVersion": 2},
+        "diagnostics": [],
+        "steps": [
+            {"id": "s1", "seq": 1, "type": "SQL_SCRIPT", "name": "步1", "durationMs": 5000, "sharePct": 70.0, "plan": {"operatorCounts": {}}},
+            {"id": "s2", "seq": 2, "type": "SQL_SCRIPT", "name": "步2", "durationMs": 2000, "sharePct": 30.0, "plan": {"operatorCounts": {}}},
+        ],
+        "onlineStats": {"p90ExecSec": 900.0},
+    }
+    cur_snap = {
+        "riskScore": 72,
+        "riskCounts": {"high": 0, "medium": 1, "info": 0},
+        "subScores": {"planStructure": 80, "skewRisk": 75, "shuffleScan": 70, "onlineHealth": 65, "scoreVersion": 2},
+        "diagnostics": [],
+        "steps": [
+            {"id": "s1", "seq": 1, "type": "SQL_SCRIPT", "name": "步1", "durationMs": 2500, "sharePct": 55.6, "plan": {"operatorCounts": {}}},
+            {"id": "s2", "seq": 2, "type": "SQL_SCRIPT", "name": "步2", "durationMs": 2000, "sharePct": 44.4, "plan": {"operatorCounts": {}}},
+        ],
+        "onlineStats": {"p90ExecSec": 600.0},
+    }
+    diff = compute_run_diff(cur_snap, prev_snap)
+    assert diff is not None
+    assert diff["onlineExecDeltaSec"] == -300.0
+    sd_map = {sd["stepId"]: sd for sd in diff["stepDeltas"]}
+    assert sd_map["s1"]["durationDeltaMs"] == -2500
+    assert sd_map["s1"]["durationDeltaPct"] == -50.0
+    assert sd_map["s2"]["durationDeltaMs"] == 0
+
+
+def test_unified_rankings_task_error_cache_and_anti_false_positive_zombie_governance(client, db, mock):
+    # Seed 3 ETLs:
+    # 1) flow_app_card: high compute, 0 downstream ETLs, HAS 2 BI cards via resource-atlas -> MUST stay core_slow (not zombie!)
+    # 2) flow_zombie: high compute, 0 downstream ETLs, 0 BI cards via resource-atlas -> becomes zombie_confirmed!
+    # 3) flow_offline_only: no online runs, has local quick_score -> merged into unified rankings union!
+    ts = now()
+    db.execute(
+        "INSERT OR REPLACE INTO etl_flows(flow_id, name, dir_path, status, outputs_json, synced_at) VALUES (?, ?, ?, 'SUCCESS', ?, ?)",
+        ("flow_app_card", "app_看板核心表", "数据仓库ETL / APP", json.dumps([{"dsId": "ds_out_app", "name": "app_看板核心表"}]), ts),
+    )
+    db.execute(
+        "INSERT OR REPLACE INTO etl_flows(flow_id, name, dir_path, status, outputs_json, synced_at) VALUES (?, ?, ?, 'SUCCESS', ?, ?)",
+        ("flow_zombie", "old_无人消费宽表", "业务部ETL", json.dumps([{"dsId": "ds_out_zombie", "name": "old_无人消费宽表"}]), ts),
+    )
+    db.execute(
+        "INSERT OR REPLACE INTO etl_flows(flow_id, name, dir_path, status, outputs_json, synced_at) VALUES (?, ?, ?, 'SUCCESS', ?, ?)",
+        ("flow_offline_only", "离线快评烂分ETL", "数据仓库ETL", json.dumps([{"dsId": "ds_out_off", "name": "离线表"}]), ts),
+    )
+    db.execute(
+        "INSERT OR REPLACE INTO perf_quick_scores(flow_id, flow_name, dir_path, etl_version, risk_score, sub_scores_json, risk_counts_json, headline, top_issue, top_step_name, max_input_rows, diagnostics_json, evaluated_at) "
+        "VALUES (?, ?, ?, 1, 22, '{}', '{\"high\":2,\"medium\":1,\"info\":0}', '静态烂分', '嵌套循环', '第 3 步 · 关联', 10000000, '[]', ?)",
+        ("flow_offline_only", "离线快评烂分ETL", "数据仓库ETL", ts),
+    )
+
+    # Mock Guandata online history/details
+    mock.post("/api/task/guandata/history/details").respond(
+        json=[
+            {
+                "taskId": "task_fail_numrows",
+                "objectId": "flow_app_card",
+                "objectName": "app_看板核心表",
+                "taskStatus": "FAILED",
+                "submitTime": "2026-12-07 08:15:00",
+                "runningTime": "2026-12-07 08:16:00",
+                "finishedTime": "2026-12-07 08:36:00",
+                "duration": 1260,
+                "cpuTime": 7200_000,
+            },
+            {
+                "taskId": "task_ok_app",
+                "objectId": "flow_app_card",
+                "objectName": "app_看板核心表",
+                "taskStatus": "FINISHED",
+                "submitTime": "2026-12-06 08:10:00",
+                "runningTime": "2026-12-06 08:10:30",
+                "finishedTime": "2026-12-06 08:28:30",
+                "duration": 1110,
+                "cpuTime": 8400_000,
+            },
+            {
+                "taskId": "task_ok_zombie",
+                "objectId": "flow_zombie",
+                "objectName": "old_无人消费宽表",
+                "taskStatus": "FINISHED",
+                "submitTime": "2026-12-07 09:00:00",
+                "runningTime": "2026-12-07 09:00:05",
+                "finishedTime": "2026-12-07 09:15:05",
+                "duration": 905,
+                "cpuTime": 4500_000,
+            },
+        ]
+    )
+
+    # 1. Before atlas card verification: neither 0-downstream-ETL flow should be falsely flagged as zombie_confirmed!
+    r1 = client.get("/api/perf/rankings?days=7&refresh=true")
+    assert r1.status_code == 200
+    body1 = r1.json()
+    assert body1["onlineAvailable"] is True
+    assert len(body1["hourlyProfile"]) == 24
+    assert body1["peakSummary"] is not None
+    by_fid1 = {it["flowId"]: it for it in body1["items"]}
+    assert set(by_fid1.keys()) == {"flow_app_card", "flow_zombie", "flow_offline_only"}
+    assert by_fid1["flow_app_card"]["governance"]["cardCheckPending"] is True
+    assert by_fid1["flow_app_card"]["governance"]["quadrant"] == "core_slow"
+    assert by_fid1["flow_zombie"]["governance"]["cardCheckPending"] is True
+    assert by_fid1["flow_zombie"]["governance"]["quadrant"] == "core_slow"
+    assert by_fid1["flow_offline_only"]["hasOnline"] is False
+    assert by_fid1["flow_offline_only"]["localScore"] == 22
+
+    # 2. Fetch failed task detail & verify permanent SQLite caching
+    err_route = mock.get("/api/task/guandata/task_fail_numrows/detail").respond(
+        json={
+            "contents": [
+                {"taskStatus": "RUNNING", "message": "开始执行"},
+                {"taskStatus": "FAILED", "message": "Job Cancelled due to numRows limit (5000000000)"},
+            ],
+            "count": 2,
+        }
+    )
+    e1 = client.get("/api/perf/tasks/task_fail_numrows/error?flowId=flow_app_card&status=FAILED")
+    assert e1.status_code == 200
+    ed1 = e1.json()
+    assert ed1["cached"] is False
+    assert ed1["fingerprint"]["code"] == "NUM_ROWS_LIMIT"
+    assert ed1["fingerprint"]["probeAction"] is True
+    assert err_route.call_count == 1
+
+    e2 = client.get("/api/perf/tasks/task_fail_numrows/error?flowId=flow_app_card&status=FAILED")
+    assert e2.status_code == 200
+    assert e2.json()["cached"] is True
+    assert err_route.call_count == 1  # Zero extra Guandata calls!
+
+    # 3. Verify resource-atlas card check: flow_app_card has 2 cards (core_slow), flow_zombie has 0 cards (zombie_confirmed!)
+    mock.post("/api/resource-atlas/ds_out_app").respond(
+        json={
+            "forwardAtlas": {
+                "nodes": [
+                    {"resourceId": "ds_out_app", "uniformResourceType": "DATA_SET_ETL", "name": "app_看板核心表"},
+                    {
+                        "resourceId": "pg_1",
+                        "uniformResourceType": "DATA_ANALYSIS_PAGE",
+                        "name": "销售总览看板",
+                        "subNodes": [
+                            {"resourceId": "cd_1", "name": "GMV趋势", "cdType": "LINE"},
+                            {"resourceId": "cd_2", "name": "客单价", "cdType": "KPI"},
+                        ],
+                    },
+                ],
+                "links": [
+                    {
+                        "sourceId": "ds_out_app",
+                        "targetId": "pg_1",
+                        "targetType": "DATA_ANALYSIS_PAGE",
+                        "subLinks": [
+                            {"targetId": "cd_1", "targetType": "DATA_PROCESS_CARD"},
+                            {"targetId": "cd_2", "targetType": "DATA_PROCESS_CARD"},
+                        ],
+                    }
+                ],
+            }
+        }
+    )
+    mock.post("/api/resource-atlas/ds_out_zombie").respond(
+        json={"forwardAtlas": {"nodes": [{"resourceId": "ds_out_zombie", "uniformResourceType": "DATA_SET_ETL"}], "links": []}}
+    )
+
+    d_app = client.get("/api/perf/etls/flow_app_card/downstream").json()
+    assert d_app["cardVerified"] is True
+    assert d_app["downstreamCards"] == 2
+    assert d_app["downstreamPages"] == 1
+
+    d_zom = client.get("/api/perf/etls/flow_zombie/downstream").json()
+    assert d_zom["cardVerified"] is True
+    assert d_zom["downstreamCards"] == 0
+
+    # Re-read cached rankings (refresh=false): governance quadrants now accurately separate core APP vs confirmed zombie!
+    r2 = client.get("/api/perf/rankings?days=7")
+    assert r2.status_code == 200
+    by_fid2 = {it["flowId"]: it for it in r2.json()["items"]}
+    assert by_fid2["flow_app_card"]["governance"]["quadrant"] == "core_slow"
+    assert by_fid2["flow_app_card"]["governance"]["cardCheckPending"] is False
+    assert by_fid2["flow_app_card"]["downstreamCards"] == 2
+    assert by_fid2["flow_app_card"]["latestErrorFingerprint"]["code"] == "NUM_ROWS_LIMIT"
+    assert by_fid2["flow_zombie"]["governance"]["quadrant"] == "zombie_confirmed"
+    assert by_fid2["flow_zombie"]["downstreamCards"] == 0

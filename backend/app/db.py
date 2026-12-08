@@ -629,6 +629,27 @@ CREATE TABLE IF NOT EXISTS perf_quick_scores (
 );
 CREATE INDEX IF NOT EXISTS idx_perf_quick_dir ON perf_quick_scores(dir_path, risk_score ASC);
 CREATE INDEX IF NOT EXISTS idx_perf_quick_score ON perf_quick_scores(risk_score ASC);
+-- 性能分析: 观远失败/取消任务过程报错明细与 Job-Engine 报错指纹永久缓存（按 task_id）
+CREATE TABLE IF NOT EXISTS perf_task_error_cache (
+    task_id TEXT PRIMARY KEY,
+    flow_id TEXT NOT NULL DEFAULT '',
+    task_status TEXT NOT NULL DEFAULT '',
+    raw_message TEXT NOT NULL DEFAULT '',
+    fingerprint_json TEXT NOT NULL DEFAULT '{}',
+    fetched_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_perf_task_err_flow ON perf_task_error_cache(flow_id, fetched_at DESC);
+-- 性能分析: ETL 输出表下游消费核验缓存（resource-atlas 看板/卡片数，24h TTL）
+CREATE TABLE IF NOT EXISTS perf_downstream_cache (
+    flow_id TEXT PRIMARY KEY,
+    output_ds_ids_json TEXT NOT NULL DEFAULT '[]',
+    downstream_etls INTEGER NOT NULL DEFAULT 0,
+    downstream_datasets INTEGER NOT NULL DEFAULT 0,
+    downstream_pages INTEGER NOT NULL DEFAULT 0,
+    downstream_cards INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'atlas',
+    fetched_at TEXT NOT NULL
+);
 """
 
 

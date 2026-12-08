@@ -48,9 +48,14 @@ from .perf_compiler import (
     summarize_etl,
 )
 from .perf_online import (
+    classify_governance_quadrant,
+    compute_local_downstream_map,
     execute_online_probes,
+    fetch_etl_downstream_consumption,
     fetch_etl_online_history,
     fetch_slow_leaderboard,
+    fetch_task_error_detail,
+    load_downstream_cache_map,
 )
 from .query import QueryService, unwrap
 from .spark_ui import SparkUIClient, summarize_spark_metrics
@@ -398,6 +403,98 @@ class PerfEtlSyncJob:
             self.finished_at = now()
 
 
+class PerfDownstreamBatchJob:
+    """Bounded-concurrency background job verifying downstream BI cards via Guandata resource-atlas (24h cached)."""
+
+    MAX_FLOWS = 30
+    CONCURRENCY = 3
+
+    def __init__(self, client: GuanClient, db: Database):
+        self.client = client
+        self.db = db
+        self.task: asyncio.Task | None = None
+        self.progress: dict[str, int] = {"done": 0, "total": 0, "succeeded": 0, "failed": 0}
+        self.current_flow_name: str = ""
+        self.error: str | None = None
+        self.started_at: str | None = None
+        self.finished_at: str | None = None
+        self.last_status: str | None = None
+
+    @property
+    def running(self) -> bool:
+        return self.task is not None and not self.task.done()
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "running": self.running,
+            "currentFlowName": self.current_flow_name,
+            "error": self.error,
+            "startedAt": self.started_at,
+            "finishedAt": self.finished_at,
+            "lastStatus": self.last_status,
+            **self.progress,
+        }
+
+    def start(self, flow_ids: list[str], *, force_refresh: bool = False) -> dict[str, Any]:
+        clean = list(dict.fromkeys(str(f).strip() for f in flow_ids if str(f).strip()))[: self.MAX_FLOWS]
+        if not clean:
+            return self.status()
+        if not self.running:
+            self.progress = {"done": 0, "total": len(clean), "succeeded": 0, "failed": 0}
+            self.current_flow_name = ""
+            self.error = None
+            self.started_at = now()
+            self.finished_at = None
+            self.last_status = None
+            self.task = asyncio.create_task(self.run(clean, force_refresh=force_refresh))
+        return self.status()
+
+    async def stop(self):
+        if self.task and not self.task.done():
+            self.task.cancel()
+            try:
+                await self.task
+            except asyncio.CancelledError:
+                pass
+
+    async def run(self, flow_ids: list[str], *, force_refresh: bool = False):
+        sem = asyncio.Semaphore(self.CONCURRENCY)
+        names_map = {
+            r["flow_id"]: r["name"]
+            for r in self.db.all("SELECT flow_id, name FROM etl_flows")
+        }
+
+        async def _one(fid: str):
+            async with sem:
+                self.current_flow_name = names_map.get(fid) or fid
+                try:
+                    res = await fetch_etl_downstream_consumption(
+                        self.client, self.db, fid, force_refresh=force_refresh
+                    )
+                    if res.get("cardVerified"):
+                        self.progress["succeeded"] += 1
+                    else:
+                        self.progress["failed"] += 1
+                except Exception:
+                    self.progress["failed"] += 1
+                finally:
+                    self.progress["done"] += 1
+
+        try:
+            await asyncio.gather(*(_one(fid) for fid in flow_ids))
+            self.current_flow_name = ""
+            self.last_status = "ok"
+        except asyncio.CancelledError:
+            self.error = "下游卡片核验已取消"
+            self.last_status = "error"
+            raise
+        except Exception as e:
+            self.error = str(e)[:300]
+            self.last_status = "error"
+        finally:
+            self.finished_at = now()
+
+
 class PerfService:
     """Coordinates ETL performance pre-sync, input preparation, EXPLAIN/profile execution, and Spark UI persistence."""
 
@@ -422,6 +519,7 @@ class PerfService:
         self.sync_job = PerfEtlSyncJob(client, db, catalog)
         self.quick_audit_job = PerfQuickAuditJob(db)
         self.batch_explain_job = PerfBatchExplainJob(db, self._start_explain_for_batch, self._wait_for_run)
+        self.downstream_batch_job = PerfDownstreamBatchJob(client, db)
         self._active_runs: dict[int, asyncio.Task] = {}
         self._sample_locks: dict[str, asyncio.Lock] = {}
 
@@ -456,6 +554,7 @@ class PerfService:
         await self.sync_job.stop()
         await self.quick_audit_job.stop()
         await self.batch_explain_job.stop()
+        await self.downstream_batch_job.stop()
         tasks = list(self._active_runs.values())
         for t in tasks:
             if not t.done():
@@ -486,6 +585,7 @@ class PerfService:
             "sync": sync_status,
             "quickAudit": self.quick_audit_job.status(),
             "batchExplain": self.batch_explain_job.status(),
+            "downstreamBatch": self.downstream_batch_job.status(),
             "leaderboardCachedAt": lb_cache["fetched_at"] if lb_cache else None,
             "analyzedFlowCount": analyzed_flows,
             "recentRuns": recent_runs,
@@ -743,6 +843,27 @@ class PerfService:
         runs = self.list_runs(flow_id=flow_id, limit=20)
         all_ready = all(i["sourceType"] != "missing" for i in inputs) if inputs else True
 
+        local_ds = compute_local_downstream_map(self.db).get(flow_id) or {
+            "outputCount": len(summary.get("outputs") or []),
+            "outputDsIds": [],
+            "downstreamEtlCount": 0,
+        }
+        cached_ds = load_downstream_cache_map(self.db).get(flow_id)
+        downstream_info = {
+            "flowId": flow_id,
+            "outputCount": int(local_ds["outputCount"]),
+            "outputDsIds": local_ds["outputDsIds"],
+            "downstreamEtlCount": max(
+                int(local_ds["downstreamEtlCount"]),
+                int(cached_ds["downstreamEtlCount"]) if cached_ds else 0,
+            ),
+            "downstreamDatasets": int(cached_ds["downstreamDatasets"]) if cached_ds else 0,
+            "downstreamPages": int(cached_ds["downstreamPages"]) if cached_ds else 0,
+            "downstreamCards": int(cached_ds["downstreamCards"]) if cached_ds else 0,
+            "cardVerified": bool(cached_ds and cached_ds.get("cardVerified")),
+            "fetchedAt": cached_ds.get("fetchedAt") if cached_ds else None,
+        }
+
         return {
             "flowId": flow_id,
             "name": row["name"],
@@ -760,6 +881,7 @@ class PerfService:
             "summary": summary,
             "inputs": inputs,
             "allInputsReady": all_ready,
+            "downstream": downstream_info,
             "runs": runs,
         }
 
@@ -788,6 +910,415 @@ class PerfService:
     async def get_slow_leaderboard(self, days: int = 7, *, refresh: bool = False) -> dict[str, Any]:
         """Aggregate Guandata ETL_COMBINED history into the overview slow-ETL leaderboard."""
         return await fetch_slow_leaderboard(self.client, self.db, days=days, refresh=refresh)
+
+    async def get_task_error(
+        self,
+        task_id: str,
+        *,
+        flow_id: str = "",
+        task_status: str = "",
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Fetch (or read permanently cached) failed task process message and Job-Engine fingerprint."""
+        return await fetch_task_error_detail(
+            self.client,
+            self.db,
+            task_id,
+            flow_id=flow_id,
+            task_status=task_status,
+            force_refresh=refresh,
+        )
+
+    async def get_etl_downstream(self, flow_id: str, *, refresh: bool = False) -> dict[str, Any]:
+        """Verify an ETL's downstream BI pages/cards via Guandata resource-atlas (24h SQLite cached)."""
+        return await fetch_etl_downstream_consumption(
+            self.client,
+            self.db,
+            flow_id,
+            force_refresh=refresh,
+        )
+
+    def start_downstream_batch(
+        self,
+        flow_ids: list[str] | None = None,
+        *,
+        days: int = 7,
+        limit: int = 30,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Start bounded background card verification for selected ETLs or top high-compute 0-downstream-ETL candidates."""
+        limit = max(1, min(PerfDownstreamBatchJob.MAX_FLOWS, int(limit)))
+        picked = [str(f).strip() for f in (flow_ids or []) if str(f).strip()]
+        if not picked:
+            local_ds = compute_local_downstream_map(self.db)
+            atlas_cache = load_downstream_cache_map(self.db)
+            flows_by_name = {
+                str(r["name"] or "").strip(): r["flow_id"]
+                for r in self.db.all("SELECT flow_id, name FROM etl_flows")
+            }
+            known_ids = {r["flow_id"] for r in self.db.all("SELECT flow_id FROM etl_flows")}
+            # Read latest cached leaderboard for target days (fallback to any cached leaderboard)
+            lb_row = self.db.one(
+                "SELECT payload_json FROM perf_online_cache WHERE scope_key = ?",
+                (f"leaderboard:{days}",),
+            ) or self.db.one(
+                "SELECT payload_json FROM perf_online_cache WHERE scope_key LIKE 'leaderboard:%' ORDER BY fetched_at DESC LIMIT 1"
+            )
+            lb_items: list[dict[str, Any]] = []
+            if lb_row:
+                try:
+                    lb_items = json.loads(lb_row["payload_json"] or "{}").get("items") or []
+                except ValueError:
+                    lb_items = []
+            for it in lb_items:
+                oid = str(it.get("objectId") or "").strip()
+                oname = str(it.get("objectName") or "").strip()
+                fid = oid if oid in known_ids else flows_by_name.get(oname)
+                if not fid:
+                    continue
+                lds = local_ds.get(fid) or {"downstreamEtlCount": 0}
+                if int(lds.get("downstreamEtlCount") or 0) > 0:
+                    continue
+                if not force_refresh:
+                    ac = atlas_cache.get(fid)
+                    if ac and ac.get("fresh"):
+                        continue
+                if fid not in picked:
+                    picked.append(fid)
+                if len(picked) >= limit:
+                    break
+        if not picked:
+            return {**self.downstream_batch_job.status(), "skippedAllCached": True}
+        return self.downstream_batch_job.start(picked[:limit], force_refresh=force_refresh)
+
+    @staticmethod
+    def _extract_top_hotspot(steps_json: str | None) -> dict[str, Any] | None:
+        try:
+            steps = json.loads(steps_json or "[]")
+        except ValueError:
+            return None
+        compute = [s for s in steps if isinstance(s, dict) and s.get("type") != "INPUT_DATASET"]
+        if not compute:
+            return None
+        top = max(compute, key=lambda s: (float(s.get("sharePct") or 0.0), float(s.get("durationMs") or 0.0)))
+        return {
+            "stepId": top.get("id"),
+            "seq": int(top.get("seq") or 0),
+            "name": str(top.get("name") or ""),
+            "typeLabel": str(top.get("typeLabel") or top.get("type") or ""),
+            "sharePct": round(float(top.get("sharePct") or 0.0), 1),
+            "shareKind": top.get("shareKind") or "estimated",
+            "durationMs": top.get("durationMs"),
+            "rowRatio": top.get("rowRatio"),
+            "maxSkewRatio": top.get("maxSkewRatio"),
+            "shuffleWriteBytes": int(top.get("shuffleWriteBytes") or 0),
+            "diskBytesSpilled": int(top.get("diskBytesSpilled") or 0),
+        }
+
+    async def get_unified_rankings(self, days: int = 7, *, refresh: bool = False) -> dict[str, Any]:
+        """Unified Level-1 board merging Guandata online slow ETLs, static quick-audit scores, local EXPLAIN/Profile runs,
+        downstream ETL/card consumption, and 4-quadrant governance ROI tags into a single table.
+        """
+        lb = await fetch_slow_leaderboard(self.client, self.db, days=days, refresh=refresh)
+
+        # Load local completed perf_runs (latest overall + latest profile run per flow)
+        latest_run_by_flow: dict[str, dict[str, Any]] = {}
+        latest_profile_by_flow: dict[str, dict[str, Any]] = {}
+        for r in self.db.all(
+            """
+            SELECT id, flow_id, flow_name, dir_path, mode, risk_score, risk_counts_json,
+                   diff_json, headline, total_local_ms, steps_json, finished_at
+            FROM perf_runs
+            WHERE status = 'done'
+            ORDER BY id DESC
+            """
+        ):
+            fid = r["flow_id"]
+            if fid not in latest_run_by_flow:
+                latest_run_by_flow[fid] = r
+            if r["mode"] == "profile" and fid not in latest_profile_by_flow:
+                latest_profile_by_flow[fid] = r
+
+        quick_by_flow = {
+            r["flow_id"]: r
+            for r in self.db.all("SELECT * FROM perf_quick_scores")
+        }
+        flows_by_id = {
+            r["flow_id"]: r
+            for r in self.db.all("SELECT flow_id, name, dir_path FROM etl_flows")
+        }
+        cat_by_id = {
+            r["flow_id"]: r
+            for r in self.db.all("SELECT flow_id, name, dir_path, node_count, trigger_type, sync_status FROM perf_etl_catalog")
+        }
+        local_ds_map = compute_local_downstream_map(self.db)
+        atlas_cache = load_downstream_cache_map(self.db)
+
+        unified: list[dict[str, Any]] = []
+        seen_flow_ids: set[str] = set()
+
+        # 1. Start with online-active ETLs from leaderboard (already enriched with local metadata/downstream/governance)
+        for it in lb.get("items") or []:
+            fid = it.get("flowId")
+            if fid:
+                seen_flow_ids.add(fid)
+            lrun = latest_run_by_flow.get(fid or "")
+            prun = latest_profile_by_flow.get(fid or "")
+            qrow = quick_by_flow.get(fid or "")
+            cat = cat_by_id.get(fid or "")
+
+            top_hotspot = None
+            score_delta = None
+            latest_run_mode = None
+            latest_run_finished_at = None
+            if lrun:
+                top_hotspot = self._extract_top_hotspot(lrun["steps_json"])
+                latest_run_mode = lrun["mode"]
+                latest_run_finished_at = lrun["finished_at"]
+                try:
+                    d_obj = json.loads(lrun["diff_json"] or "null")
+                    if isinstance(d_obj, dict):
+                        score_delta = d_obj.get("scoreDelta")
+                except ValueError:
+                    pass
+            elif qrow and qrow.get("top_step_name"):
+                top_hotspot = {
+                    "stepId": None,
+                    "seq": 0,
+                    "name": qrow["top_step_name"],
+                    "typeLabel": "静态快评",
+                    "sharePct": 0.0,
+                    "shareKind": "estimated",
+                    "durationMs": None,
+                    "rowRatio": None,
+                    "maxSkewRatio": None,
+                    "shuffleWriteBytes": 0,
+                    "diskBytesSpilled": 0,
+                }
+
+            local_profile_ms = int(prun["total_local_ms"]) if prun and prun.get("total_local_ms") else None
+
+            unified.append(
+                {
+                    **it,
+                    "name": it.get("objectName") or (flows_by_id.get(fid or "") or {}).get("name") or fid or "未知 ETL",
+                    "hasOnline": True,
+                    "triggerType": (cat or {}).get("trigger_type"),
+                    "localProfileMs": local_profile_ms,
+                    "latestRunMode": latest_run_mode,
+                    "latestRunFinishedAt": latest_run_finished_at,
+                    "scoreDelta": score_delta,
+                    "topHotspot": top_hotspot,
+                    "maxInputRows": int(qrow["max_input_rows"] or 0) if qrow else 0,
+                }
+            )
+
+        # 2. Union local-only ETLs that have a completed perf_run or quick_score (not in online window)
+        local_only_ids = list(
+            dict.fromkeys([*latest_run_by_flow.keys(), *quick_by_flow.keys()])
+        )
+        for fid in local_only_ids:
+            if fid in seen_flow_ids:
+                continue
+            seen_flow_ids.add(fid)
+            fmeta = flows_by_id.get(fid)
+            cat = cat_by_id.get(fid)
+            lrun = latest_run_by_flow.get(fid)
+            prun = latest_profile_by_flow.get(fid)
+            qrow = quick_by_flow.get(fid)
+
+            name = (
+                (cat or {}).get("name")
+                or (fmeta or {}).get("name")
+                or (lrun or {}).get("flow_name")
+                or (qrow or {}).get("flow_name")
+                or fid
+            )
+            dir_p = (
+                (fmeta or {}).get("dir_path")
+                or (cat or {}).get("dir_path")
+                or (lrun or {}).get("dir_path")
+                or (qrow or {}).get("dir_path")
+                or ""
+            )
+
+            local_score: int | None = None
+            local_score_kind = "none"
+            risk_counts: dict[str, int] = {}
+            latest_run_id: int | None = None
+            latest_run_mode: str | None = None
+            latest_run_finished_at: str | None = None
+            score_delta = None
+            top_issue = ""
+            top_hotspot = None
+            if lrun:
+                local_score = int(lrun["risk_score"])
+                local_score_kind = str(lrun["mode"] or "explain")
+                risk_counts = json.loads(lrun["risk_counts_json"] or "{}")
+                latest_run_id = int(lrun["id"])
+                latest_run_mode = lrun["mode"]
+                latest_run_finished_at = lrun["finished_at"]
+                top_issue = lrun.get("headline") or ""
+                top_hotspot = self._extract_top_hotspot(lrun["steps_json"])
+                try:
+                    d_obj = json.loads(lrun["diff_json"] or "null")
+                    if isinstance(d_obj, dict):
+                        score_delta = d_obj.get("scoreDelta")
+                except ValueError:
+                    pass
+            elif qrow:
+                local_score = int(qrow["risk_score"])
+                local_score_kind = "quick"
+                risk_counts = json.loads(qrow["risk_counts_json"] or "{}")
+                top_issue = qrow.get("top_issue") or ""
+                if qrow.get("top_step_name"):
+                    top_hotspot = {
+                        "stepId": None,
+                        "seq": 0,
+                        "name": qrow["top_step_name"],
+                        "typeLabel": "静态快评",
+                        "sharePct": 0.0,
+                        "shareKind": "estimated",
+                        "durationMs": None,
+                        "rowRatio": None,
+                        "maxSkewRatio": None,
+                        "shuffleWriteBytes": 0,
+                        "diskBytesSpilled": 0,
+                    }
+
+            lds = local_ds_map.get(fid) or {"outputCount": 0, "outputDsIds": [], "downstreamEtlCount": 0}
+            ac = atlas_cache.get(fid)
+            ds_etls = max(int(lds["downstreamEtlCount"]), int(ac["downstreamEtlCount"]) if ac else 0)
+            card_verified = bool(ac and ac.get("cardVerified"))
+            ds_cards = int(ac["downstreamCards"]) if card_verified and ac else None
+            ds_pages = int(ac["downstreamPages"]) if card_verified and ac else None
+
+            gov = classify_governance_quadrant(
+                p90_exec_sec=None,
+                total_cpu_sec=None,
+                total_exec_sec=None,
+                runs_per_day=None,
+                triage_kind=None,
+                unstable_rate=None,
+                risk_score=local_score,
+                downstream_etl_count=ds_etls,
+                downstream_cards=ds_cards,
+                card_verified=card_verified,
+                has_online=False,
+            )
+
+            unified.append(
+                {
+                    "objectId": fid,
+                    "objectName": name,
+                    "name": name,
+                    "flowId": fid,
+                    "inLocalCatalog": bool(fmeta),
+                    "dirPath": dir_p,
+                    "nodeCount": int((cat or {}).get("node_count") or 0),
+                    "syncStatus": (cat or {}).get("sync_status") or "pending",
+                    "triggerType": (cat or {}).get("trigger_type"),
+                    "hasOnline": False,
+                    "runCount": 0,
+                    "runsPerDay": 0.0,
+                    "successCount": 0,
+                    "failedCount": 0,
+                    "canceledCount": 0,
+                    "unstableRate": 0.0,
+                    "latestStatus": None,
+                    "latestSubmitTime": None,
+                    "latestExecSec": None,
+                    "avgExecSec": 0.0,
+                    "p50ExecSec": 0.0,
+                    "p90ExecSec": 0.0,
+                    "maxExecSec": 0.0,
+                    "volatilityRatio": None,
+                    "avgDurationSec": 0.0,
+                    "avgQueueSec": 0.0,
+                    "p90QueueSec": 0.0,
+                    "avgQueueRatio": 0.0,
+                    "avgCpuTimeSec": None,
+                    "p90CpuTimeSec": None,
+                    "totalExecSec": 0.0,
+                    "totalCpuTimeSec": 0.0,
+                    "avgParallelism": None,
+                    "daytimePeakRatio": 0.0,
+                    "peakHourHitRatio": 0.0,
+                    "execTrend": [],
+                    "recentRuns": [],
+                    "latestErrorFingerprint": None,
+                    "triage": None,
+                    "localScore": local_score,
+                    "localScoreKind": local_score_kind,
+                    "latestRunId": latest_run_id,
+                    "latestRunMode": latest_run_mode,
+                    "latestRunFinishedAt": latest_run_finished_at,
+                    "localProfileMs": int(prun["total_local_ms"]) if prun and prun.get("total_local_ms") else None,
+                    "scoreDelta": score_delta,
+                    "riskCounts": risk_counts,
+                    "topHotspot": top_hotspot,
+                    "topIssue": top_issue,
+                    "maxInputRows": int(qrow["max_input_rows"] or 0) if qrow else 0,
+                    "outputCount": int(lds["outputCount"]),
+                    "downstreamEtlCount": ds_etls,
+                    "downstreamCards": ds_cards,
+                    "downstreamPages": ds_pages,
+                    "cardVerified": card_verified,
+                    "downstreamFetchedAt": ac.get("fetchedAt") if ac else None,
+                    "governance": gov,
+                }
+            )
+
+        # Default ranking: total CPU cost desc -> P90 exec desc -> total exec desc -> lowest local score
+        unified.sort(
+            key=lambda x: (
+                0 if x.get("hasOnline") else 1,
+                -(float(x.get("totalCpuTimeSec") or 0.0)),
+                -(float(x.get("p90ExecSec") or x.get("avgExecSec") or 0.0)),
+                -(float(x.get("totalExecSec") or 0.0)),
+                int(x["localScore"]) if x.get("localScore") is not None else 999,
+            )
+        )
+
+        counts = {
+            "total": len(unified),
+            "onlineActive": sum(1 for x in unified if x.get("hasOnline")),
+            "core_slow": sum(1 for x in unified if (x.get("governance") or {}).get("quadrant") == "core_slow"),
+            "zombie_confirmed": sum(1 for x in unified if (x.get("governance") or {}).get("quadrant") == "zombie_confirmed"),
+            "high_freq_schedule": sum(1 for x in unified if (x.get("governance") or {}).get("quadrant") == "high_freq_schedule"),
+            "low_priority": sum(1 for x in unified if (x.get("governance") or {}).get("quadrant") == "low_priority"),
+            "cardCheckPending": sum(1 for x in unified if (x.get("governance") or {}).get("cardCheckPending")),
+            "highRisk": sum(
+                1
+                for x in unified
+                if int((x.get("riskCounts") or {}).get("high") or 0) > 0
+                or (x.get("localScore") is not None and int(x["localScore"]) < 60)
+            ),
+            "analyzed": sum(1 for x in unified if x.get("localScore") is not None),
+            "profiled": sum(1 for x in unified if x.get("localProfileMs") is not None),
+            "failedOrUnstable": sum(
+                1 for x in unified if int(x.get("failedCount") or 0) + int(x.get("canceledCount") or 0) > 0
+            ),
+        }
+
+        return {
+            "available": bool(lb.get("available")) or len(unified) > 0,
+            "onlineAvailable": bool(lb.get("available")),
+            "error": lb.get("error"),
+            "warning": lb.get("warning"),
+            "days": int(lb.get("days") or days),
+            "totalTasks": int(lb.get("totalTasks") or 0),
+            "etlCount": int(lb.get("etlCount") or 0),
+            "fetchedAt": lb.get("fetchedAt"),
+            "cached": bool(lb.get("cached")),
+            "stale": bool(lb.get("stale")),
+            "triageCounts": lb.get("triageCounts") or {},
+            "hourlyProfile": lb.get("hourlyProfile") or [],
+            "peakSummary": lb.get("peakSummary"),
+            "counts": counts,
+            "downstreamBatch": self.downstream_batch_job.status(),
+            "items": unified,
+        }
 
     def start_quick_audit(self, dir_prefix: str = "") -> dict[str, Any]:
         return self.quick_audit_job.start(dir_prefix)

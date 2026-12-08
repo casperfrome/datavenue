@@ -1,3 +1,5 @@
+import type { PerfStepResult } from '../../api'
+
 export const CATEGORY_LABELS: Record<string, string> = {
   plan: '计划结构',
   skew: '倾斜/发散',
@@ -29,10 +31,37 @@ export function fmtMs(ms: number | null | undefined): string {
 
 export function fmtSec(sec: number | null | undefined): string {
   if (sec == null) return '—'
-  if (sec < 60) return `${sec.toFixed(1)} s`
+  if (sec < 60) return `${sec.toFixed(1)}s`
   const m = Math.floor(sec / 60)
   const r = Math.round(sec % 60)
-  return `${m}m ${r}s`
+  if (m < 60) return `${m}m ${r}s`
+  const h = Math.floor(m / 60)
+  return `${h}h ${m % 60}m`
+}
+
+export function fmtCpuHours(cpuSec: number | null | undefined): string {
+  if (cpuSec == null || cpuSec <= 0) return '—'
+  const hrs = cpuSec / 3600
+  if (hrs >= 10) return `${hrs.toFixed(1)} 核时`
+  if (hrs >= 0.1) return `${hrs.toFixed(2)} 核时`
+  return `${Math.round(cpuSec)} 核·秒`
+}
+
+export function fmtRowsCn(n: number | null | undefined): string {
+  if (n == null || n <= 0) return '—'
+  if (n >= 100_000_000) return `${(n / 100_000_000).toFixed(2)}亿`
+  if (n >= 10_000) return `${(n / 10_000).toFixed(1)}万`
+  return n.toLocaleString()
+}
+
+export function fmtTimeShort(iso: string | null | undefined): string {
+  if (!iso) return '—'
+  return iso.slice(5, 16).replace('T', ' ')
+}
+
+export function fmtTimeFull(iso: string | null | undefined): string {
+  if (!iso) return '—'
+  return iso.slice(0, 19).replace('T', ' ')
 }
 
 export function heatClass(pct: number): 'hot' | 'warm' | 'cool' {
@@ -45,4 +74,112 @@ export function scoreTone(score: number): 'good' | 'warn' | 'bad' {
   if (score >= 80) return 'good'
   if (score >= 50) return 'warn'
   return 'bad'
+}
+
+export interface PlainMetricSentence {
+  tone: 'bad' | 'warn' | 'ok' | 'info'
+  label: string
+  text: string
+  helpKey?: string
+}
+
+/** Translate raw Spark step metrics into novice-friendly plain Chinese diagnostic sentences. */
+export function translateStepMetrics(step: PerfStepResult, mode: 'explain' | 'profile'): PlainMetricSentence[] {
+  const out: PlainMetricSentence[] = []
+
+  if (mode === 'profile') {
+    if (step.durationMs != null) {
+      out.push({
+        tone: step.sharePct >= 35 ? 'bad' : step.sharePct >= 15 ? 'warn' : 'ok',
+        label: '耗时占比',
+        text: `本步本地实跑 ${fmtMs(step.durationMs)}，占整条链路 ${step.sharePct.toFixed(1)}%${step.sharePct >= 35 ? '（头号耗时大户）' : ''}`,
+      })
+    }
+
+    if (step.inputRows != null && step.outputRows != null) {
+      const ratio = step.rowRatio ?? (step.inputRows > 0 ? step.outputRows / step.inputRows : 1)
+      if (ratio >= 2.0 && step.outputRows >= 500) {
+        out.push({
+          tone: ratio >= 5 ? 'bad' : 'warn',
+          label: '行数膨胀',
+          text: `输入 ${step.inputRows.toLocaleString()} 行 → 暴涨至 ${step.outputRows.toLocaleString()} 行（膨胀 ${ratio.toFixed(1)} 倍）→ 高度疑似 JOIN 关联键不唯一导致多对多发散`,
+        })
+      } else {
+        out.push({
+          tone: 'ok',
+          label: '数据吞吐',
+          text: `输入 ${step.inputRows.toLocaleString()} 行 → 输出 ${step.outputRows.toLocaleString()} 行（变化 ${ratio.toFixed(2)}x）`,
+        })
+      }
+    }
+
+    const shufWrite = step.shuffleWriteBytes || 0
+    const shufRead = step.shuffleReadBytes || 0
+    const diskSpill = step.diskBytesSpilled || 0
+    const memSpill = step.memoryBytesSpilled || 0
+    if (diskSpill > 0 || memSpill > 50 * 1024 * 1024) {
+      out.push({
+        tone: diskSpill > 0 ? 'bad' : 'warn',
+        label: '内存溢写 Spill',
+        text: `Shuffle 写 ${fmtBytes(shufWrite)}，内存溢写 ${fmtBytes(memSpill)}${diskSpill > 0 ? `、落盘 Spill ${fmtBytes(diskSpill)}` : ''} → 单 Task 内存吃紧，建议减少 JOIN 前数据量或裁剪宽表列`,
+        helpKey: 'spill_shuffle',
+      })
+    } else if (shufWrite > 0 || shufRead > 0) {
+      out.push({
+        tone: shufWrite >= 100 * 1024 * 1024 ? 'warn' : 'info',
+        label: '网络 Shuffle',
+        text: `Shuffle 读 ${fmtBytes(shufRead)} / 写 ${fmtBytes(shufWrite)}，未发生磁盘 Spill 溢写`,
+        helpKey: 'spill_shuffle',
+      })
+    }
+
+    const skew = step.maxSkewRatio || 1
+    if (skew >= 3.0 && (step.maxTaskDurationMs || 0) >= 300) {
+      out.push({
+        tone: skew >= 8 ? 'bad' : 'warn',
+        label: 'Task 倾斜',
+        text: `最慢 Task（${fmtMs(step.maxTaskDurationMs)}）是中位数的 ${skew.toFixed(1)} 倍 → 存在明显数据倾斜，检查 Join/Group/Window 键是否含大量 NULL 或热点值`,
+        helpKey: 'skew_ratio',
+      })
+    } else if (step.sparkUiExecIds && step.sparkUiExecIds.length > 0) {
+      out.push({
+        tone: 'ok',
+        label: 'Task 均衡',
+        text: `Task 最慢/中位比 ${skew.toFixed(1)}x，分区负载相对均匀`,
+        helpKey: 'skew_ratio',
+      })
+    }
+  } else {
+    // EXPLAIN mode plain translation
+    const ops = step.plan?.operatorCounts || {}
+    const heavyParts: string[] = []
+    if (ops.CartesianProduct) heavyParts.push(`笛卡尔积 ×${ops.CartesianProduct}`)
+    if (ops.BroadcastNestedLoopJoin) heavyParts.push(`嵌套循环关联 ×${ops.BroadcastNestedLoopJoin}`)
+    if (ops.SortMergeJoin) heavyParts.push(`大表排序归并关联 ×${ops.SortMergeJoin}`)
+    if (ops.Exchange) heavyParts.push(`全网 Shuffle ×${ops.Exchange}`)
+    if (ops.Window) heavyParts.push(`窗口排序 ×${ops.Window}`)
+    if (ops.Expand) heavyParts.push(`多重去重膨胀 ×${ops.Expand}`)
+
+    out.push({
+      tone: step.sharePct >= 35 ? 'bad' : step.sharePct >= 15 ? 'warn' : 'info',
+      label: '预估结构占比',
+      text: `本步估算占整条链路代价 ${step.sharePct.toFixed(1)}%${step.scaleLabel ? `（真实规模：${step.scaleLabel}）` : ''}${step.scaleAdjusted ? ' · 已关闭大表误广播还原真实 SortMergeJoin' : ''}`,
+    })
+    if (heavyParts.length > 0) {
+      out.push({
+        tone: ops.CartesianProduct || ops.BroadcastNestedLoopJoin ? 'bad' : 'warn',
+        label: '重型物理算子',
+        text: `执行计划包含：${heavyParts.join('、')}。如需实测真实耗时与行数膨胀，可准备样本后运行「实跑深度剖析」。`,
+        helpKey: 'spill_shuffle',
+      })
+    } else {
+      out.push({
+        tone: 'ok',
+        label: '算子轻量',
+        text: '物理计划未出现高危嵌套循环或重度 Shuffle 算子。',
+      })
+    }
+  }
+
+  return out
 }

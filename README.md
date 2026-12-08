@@ -40,7 +40,7 @@ python3 -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8765
 | 凭证管理 | `/credentials` | 真实后端（观远/飞书/DeepSeek 凭证状态与连通性测试） | `frontend/src/components/credentials/CredentialsPage.tsx` |
 | 数据监控 | `/monitor` | 真实后端（SQLite + 本机 Spark / 观远双通道 + 定时调度 + AI 看板） | `frontend/src/components/monitor/MonitorPage.tsx` |
 | 常用表管理 | `/common-tables` | 真实后端（观远数据集本地 Spark 快照与定时/补更同步） | `frontend/src/components/commonTables/CommonTablesPage.tsx` |
-| 性能分析 | `/performance` | 真实后端（线上慢 ETL 巡检 + 目录快评 + 真实规模 `EXPLAIN` + AST 片段诊断 + 线上只读轻探针 + Spark UI 实跑） | `frontend/src/components/performance/PerformancePage.tsx` |
+| 性能分析 | `/performance` | 真实后端（统一主榜 + 24h 高峰 + 报错指纹库 + 防误判治理四象限 + 单页三层漏斗 + 探针与 Spark UI 实跑） | `frontend/src/components/performance/PerformancePage.tsx` |
 
 > 独立详情路由：单条监控规则看板 `/monitor/rules/:ruleId`、监控组 AI 原生 HTML 看板 `/monitor/groups/:groupId/ai-dashboards/:dashboardId`（或 `new`）。
 
@@ -99,8 +99,10 @@ python3 -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8765
 
 ### 8. 性能分析（`/performance`）
 
-- 面向观远 ETL 的全链路性能诊断与巡检：总览提供「观远线上慢 ETL 巡检榜」（拆分纯执行/排队/CPU 并行度与一阶归因）与「目录静态烂分榜（纯本地 AST + 真实规模传播秒级快评）」双入口，并支持勾选批量执行完整 Spark `EXPLAIN`；单 ETL 体检支持按可调并发度（默认 3，1–5 可选，配合后端 Metastore DDL 并发锁）一键并行准备缺失输入表，按观远真实表行数关闭大表误广播还原 `SortMergeJoin`、结合 `sqlglot` AST 精确定位到 SQL 行号片段、以规模加权四维子分与同类封顶输出 0–100 健康分、自动对比同 ETL 上一次报告 Diff，并支持手动勾选触发带缓存配额的观远只读轻探针实锤多对多发散与 NULL/热点倾斜；分析结果页采用极简双栏摘要头 + 分层 4 页签（诊断总览、步骤与风险主从分栏、线上探针、底层计划与 Spark UI 排查）及左侧 ETL 目录树一键折叠。
-- **前端**：`frontend/src/components/performance/PerformancePage.tsx`、`PerfOverviewHub.tsx`、`PerfEtlTree.tsx`、`PerfEtlPane.tsx`、`PerfReportView.tsx`、`PerfSummaryHeader.tsx`、`PerfOverviewTab.tsx`、`PerfStepsWorkspace.tsx`、`PerfSqlSnippet.tsx`、`PerfProbePanel.tsx`、`perfFormat.ts`、`performance.css`
+- 面向观远 ETL 的全链路性能诊断与治理工作台，采用「**统一主榜 → 单页三层漏斗 → 折叠原始抽屉**」信息架构：
+  - **统一性能主榜（Level 1）**：单表融合观远线上运行实况（`P50 / P90 / Max`、波动率、周期总 CPU 核时、高频/级联风暴归因与迷你趋势图）、目录纯本地 AST 静态快评与本地 EXPLAIN/实跑结果；顶部配备折叠式全平台 24h 排队与算力分布条及一行紧凑状态条，左侧 ETL 目录树默认折叠为窄边栏；结合本地 `etl_inputs` 与按需/Top-30 后台 `resource-atlas` 卡片核验划分防误判「治理 ROI 四象限」（仅 `下游 ETL=0 且已核验卡片=0` 才标无消费僵尸）；支持行内展开近 10 次运行明细、按 `taskId` 永久缓存观远 Job-Engine 报错指纹库，以及勾选批量执行 Spark `EXPLAIN` 或核验下游卡片消费。
+  - **单页三层漏斗（Level 2 & Level 3）**：顶部一句话结论与线上报错指纹/调度/Diff 摘要卡（已有报告时输入表准备区默认折叠为顶部胶囊，支持 1–5 并发一键准备缺失表）→ 中部「步骤耗时/代价瀑布条」（高亮覆盖 80% 耗时的热点步骤并叠加单步 Diff 涨跌）→ 底部「选中片段证据面板」（白话指标翻译、AST 行号 SQL 高亮含大表 `collect_set/list` 与多输出/宽表红线、同步骤合并的观远只读轻探针及内联口径释义提示）；整链物理计划与本机 Spark UI（`127.0.0.1:4040`）原始 Stages/Executions 收拢在底部折叠抽屉。
+- **前端**：`frontend/src/components/performance/PerformancePage.tsx`、`PerfUnifiedBoard.tsx`、`PerfHourlyBanner.tsx`、`PerfSparkline.tsx`、`PerfMetricHelp.tsx`、`PerfEtlTree.tsx`、`PerfEtlPane.tsx`、`PerfReportView.tsx`、`PerfSummaryHeader.tsx`、`PerfWaterfall.tsx`、`PerfStepEvidence.tsx`、`PerfRawDrawer.tsx`、`PerfPlanTree.tsx`、`PerfSqlSnippet.tsx`、`perfFormat.ts`、`performance.css`
 - **后端**：`backend/app/services/perf.py`、`backend/app/services/perf_ast.py`、`backend/app/services/perf_compiler.py`、`backend/app/services/perf_online.py`、`backend/app/services/perf_batch.py`、`backend/app/services/spark_ui.py`
 
 ### 全局共享与基础设施

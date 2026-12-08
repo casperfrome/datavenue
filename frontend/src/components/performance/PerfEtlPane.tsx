@@ -6,6 +6,7 @@ import {
   Gauge,
   Loader2,
   Play,
+  Radar,
   RefreshCw,
   SlidersHorizontal,
   Sparkles,
@@ -18,6 +19,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   api,
   errorText,
+  type PerfDownstreamInfo,
   type PerfEtlDetail,
   type PerfInputReadiness,
   type PerfOnlineHistory,
@@ -111,9 +113,12 @@ export default function PerfEtlPane({
   const [onlineHistory, setOnlineHistory] = useState<PerfOnlineHistory | null>(null)
   const [refreshingOnline, setRefreshingOnline] = useState(false)
   const [probing, setProbing] = useState(false)
+  const [downstream, setDownstream] = useState<PerfDownstreamInfo | null>(null)
+  const [checkingDownstream, setCheckingDownstream] = useState(false)
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err' | 'info'; text: string } | null>(null)
   const [startingMode, setStartingMode] = useState<'explain' | 'profile' | null>(null)
   const [showInputsPanel, setShowInputsPanel] = useState(false)
+  const inputsTouchedRef = useRef(false)
   const [prepareConcurrency, setPrepareConcurrency] = useState<number>(loadPrepareConcurrency)
   const [batchPrep, setBatchPrep] = useState<{
     total: number
@@ -176,6 +181,10 @@ export default function PerfEtlPane({
         const d = await api.perfEtlDetail(flowId, refresh)
         if (!mountedRef.current || seq !== loadSeqRef.current) return
         setDetail(d)
+        if (d.downstream) setDownstream(d.downstream)
+        if (!inputsTouchedRef.current) {
+          setShowInputsPanel(d.runs.length === 0 && d.inputs.length > 0)
+        }
         setDetailError(null)
         const currentRunId = activeRunIdRef.current
         if (preserveRun && currentRunId != null && d.runs.some((r) => r.id === currentRunId)) {
@@ -442,10 +451,34 @@ export default function PerfEtlPane({
     }
   }
 
+  const handleCheckDownstream = async (force = false) => {
+    setCheckingDownstream(true)
+    try {
+      const res = await api.perfEtlDownstream(flowId, force)
+      if (!mountedRef.current) return
+      if (res.error && !res.cardVerified) {
+        setNotice({ kind: 'err', text: res.error })
+      } else {
+        setDownstream(res)
+        onDataChanged()
+      }
+    } catch (e) {
+      if (mountedRef.current) setNotice({ kind: 'err', text: `查询下游卡片失败：${errorText(e)}` })
+    } finally {
+      if (mountedRef.current) setCheckingDownstream(false)
+    }
+  }
+
+  const handleToggleInputs = () => {
+    inputsTouchedRef.current = true
+    setShowInputsPanel((v) => !v)
+  }
+
   const anyInputPreparing = Boolean(batchPrep) || (detail ? detail.inputs.some((i) => preparingIds.has(i.datasetId)) : false)
   const missingInputsCount = detail ? detail.inputs.filter((i) => i.sourceType === 'missing').length : 0
   const readyInputsCount = detail ? detail.inputs.length - missingInputsCount : 0
-  const compactInputsStrip = Boolean(detail?.allInputsReady && activeRun?.status === 'done' && !showInputsPanel && !batchPrep)
+  const hasDoneRun = activeRun?.status === 'done'
+  const dsInfo = downstream ?? detail?.downstream ?? null
 
   return (
     <div className="perf-main" hidden={hidden}>
@@ -495,12 +528,51 @@ export default function PerfEtlPane({
                   <span>{detail.dirPath || '根目录'}</span>
                   <span className="perf-dot-sep">·</span>
                   <span title={`flow_id: ${detail.flowId}`}>输出：{detail.summary.outputs.map((o) => o.name).join('、') || '无'}</span>
+                  {dsInfo && (
+                    <>
+                      <span className="perf-dot-sep">·</span>
+                      <span>
+                        下游 ETL <b>{dsInfo.downstreamEtlCount}</b>
+                        {dsInfo.cardVerified ? (
+                          <span style={{ marginLeft: 5, color: dsInfo.downstreamEtlCount === 0 && dsInfo.downstreamCards === 0 ? '#dc2626' : '#166534', fontWeight: 600 }}>
+                            · 卡片 {dsInfo.downstreamCards}{dsInfo.downstreamPages ? ` (${dsInfo.downstreamPages}页)` : ''}
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="perf-inline-btn"
+                            style={{ marginLeft: 5 }}
+                            disabled={checkingDownstream}
+                            onClick={() => void handleCheckDownstream(false)}
+                          >
+                            <Radar size={10} style={{ verticalAlign: -1, marginRight: 2 }} />
+                            {checkingDownstream ? '核验中…' : '查卡片消费'}
+                          </button>
+                        )}
+                      </span>
+                    </>
+                  )}
                   <span className="perf-dot-sep">·</span>
                   <span>同步于 {fmtTime(detail.syncedAt)}</span>
                 </div>
               </div>
 
               <div className="perf-actions">
+                {detail.inputs.length > 0 && (
+                  <button
+                    type="button"
+                    className={'perf-inputs-pill' + (detail.allInputsReady ? ' ready' : ' missing') + (showInputsPanel ? ' on' : '')}
+                    onClick={handleToggleInputs}
+                    title={detail.allInputsReady ? '全部输入表已就绪，点击管理抽样与快照' : `缺少 ${missingInputsCount} 张输入表（不影响 EXPLAIN，实跑前需准备）`}
+                  >
+                    <Database size={12} />
+                    <span>
+                      输入表 {readyInputsCount}/{detail.inputs.length}
+                      {!detail.allInputsReady ? ` · 缺 ${missingInputsCount}` : ''}
+                    </span>
+                    {showInputsPanel ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                  </button>
+                )}
                 {detail.runs.length > 0 && (
                   <select
                     className="perf-select"
@@ -557,14 +629,14 @@ export default function PerfEtlPane({
               </div>
             </div>
 
-            {/* Compact Input Readiness Strip (inline when all ready & report shown, full bar when missing/expanded) */}
-            {detail.inputs.length > 0 && (
-              <div className={'perf-inputs-inline' + (compactInputsStrip ? ' slim' : '')}>
+            {/* Collapsible Input Readiness Drawer (hidden as top pill when a report exists; expanded on demand or when no report yet) */}
+            {detail.inputs.length > 0 && (showInputsPanel || Boolean(batchPrep) || !hasDoneRun) && (
+              <div className="perf-inputs-inline">
                 <div className="perf-inputs-head">
                   <div
                     className="clickable"
                     style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600, fontSize: 12.5 }}
-                    onClick={() => setShowInputsPanel((v) => !v)}
+                    onClick={handleToggleInputs}
                   >
                     {showInputsPanel ? <ChevronDown size={13} className="muted" /> : <ChevronRight size={13} className="muted" />}
                     <Database size={13} className="muted" />
@@ -622,8 +694,8 @@ export default function PerfEtlPane({
                         </button>
                       </>
                     )}
-                    <button type="button" className="btn" onClick={() => setShowInputsPanel((v) => !v)}>
-                      {showInputsPanel ? '收起清单' : '管理输入表'}
+                    <button type="button" className="btn" onClick={handleToggleInputs}>
+                      {showInputsPanel ? '收起清单' : '展开明细'}
                     </button>
                   </div>
                 </div>

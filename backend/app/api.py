@@ -1633,9 +1633,57 @@ class PerfProbeRunIn(BaseModel):
     forceRefresh: bool = False
 
 
+class PerfDownstreamBatchIn(BaseModel):
+    flowIds: list[str] | None = None
+    days: int = 7
+    limit: int = 30
+    forceRefresh: bool = False
+
+
 @router.get("/perf/overview")
 async def perf_overview(request: Request):
     return await svc(request).perf.overview()
+
+
+@router.get("/perf/rankings")
+async def perf_rankings(request: Request, days: int = 7, refresh: bool = False):
+    return await svc(request).perf.get_unified_rankings(days=days, refresh=refresh)
+
+
+@router.get("/perf/tasks/{task_id}/error")
+async def perf_task_error(
+    request: Request,
+    task_id: str,
+    flowId: str = "",
+    status: str = "",
+    refresh: bool = False,
+):
+    return await svc(request).perf.get_task_error(
+        task_id,
+        flow_id=flowId,
+        task_status=status,
+        refresh=refresh,
+    )
+
+
+@router.get("/perf/etls/{flow_id}/downstream")
+async def perf_etl_downstream(request: Request, flow_id: str, refresh: bool = False):
+    return await svc(request).perf.get_etl_downstream(flow_id, refresh=refresh)
+
+
+@router.get("/perf/downstream/batch")
+def perf_downstream_batch_status(request: Request):
+    return svc(request).perf.downstream_batch_job.status()
+
+
+@router.post("/perf/downstream/batch")
+async def perf_downstream_batch_start(request: Request, body: PerfDownstreamBatchIn = PerfDownstreamBatchIn()):
+    return svc(request).perf.start_downstream_batch(
+        body.flowIds,
+        days=body.days,
+        limit=body.limit,
+        force_refresh=body.forceRefresh,
+    )
 
 
 @router.get("/perf/leaderboard")

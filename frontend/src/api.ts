@@ -407,6 +407,104 @@ export interface PerfProbeResult {
   error: string | null
 }
 
+export interface PerfErrorFingerprint {
+  code: string
+  category: string
+  label: string
+  tone: 'bad' | 'warn' | 'info' | 'ok'
+  probeAction?: boolean
+  cause: string
+  suggestion: string
+  taskId?: string | null
+  submitTime?: string | null
+  rawMessage?: string
+}
+
+export interface PerfTaskErrorDetail {
+  taskId: string
+  flowId: string
+  taskStatus: string
+  rawMessage: string
+  fingerprint: PerfErrorFingerprint
+  cached: boolean
+  fetchedAt: string | null
+  error: string | null
+}
+
+export interface PerfHourlyBucket {
+  hour: number
+  label: string
+  taskCount: number
+  failCount: number
+  avgQueueSec: number
+  avgQueueRatio: number
+  avgExecSec: number
+  totalExecSec: number
+  totalCpuSec: number
+  totalCpuHours: number
+}
+
+export interface PerfPeakSummary {
+  days: number
+  totalTasks: number
+  totalPlatformCpuHours: number
+  peakHours: number[]
+  peakLabel: string
+  peakAvgQueueSec: number
+  peakCpuSharePct: number
+  peakTaskSharePct: number
+  summaryText: string
+}
+
+export interface PerfDownstreamInfo {
+  flowId: string
+  outputCount: number
+  outputDsIds: string[]
+  downstreamEtlCount: number
+  downstreamDatasets: number
+  downstreamPages: number
+  downstreamCards: number
+  cardVerified: boolean
+  cached?: boolean
+  fetchedAt: string | null
+  error?: string | null
+}
+
+export interface PerfGovernanceTag {
+  quadrant: 'core_slow' | 'zombie_confirmed' | 'high_freq_schedule' | 'low_priority'
+  label: string
+  tone: 'bad' | 'warn' | 'info' | 'ok'
+  cardCheckPending: boolean
+  reason: string
+}
+
+export interface PerfDownstreamBatchStatus {
+  running: boolean
+  currentFlowName: string
+  error: string | null
+  startedAt: string | null
+  finishedAt: string | null
+  lastStatus: string | null
+  done: number
+  total: number
+  succeeded: number
+  failed: number
+  skippedAllCached?: boolean
+}
+
+export interface PerfStepDelta {
+  stepId: string
+  seq: number
+  stepName: string
+  prevDurationMs: number | null
+  curDurationMs: number | null
+  durationDeltaMs: number | null
+  durationDeltaPct: number | null
+  prevSharePct: number
+  curSharePct: number
+  shareDeltaPct: number
+}
+
 export interface PerfRunDiff {
   prevRunId: number
   prevMode: string
@@ -421,6 +519,7 @@ export interface PerfRunDiff {
   newCount: number
   operatorDeltas: Record<string, { before: number; after: number; delta: number }>
   onlineExecDeltaSec: number | null
+  stepDeltas?: PerfStepDelta[]
   versionUpgraded: boolean
 }
 
@@ -549,6 +648,111 @@ export interface PerfRunSummary {
   elapsedMs: number | null
 }
 
+export interface PerfTopHotspot {
+  stepId: string | null
+  seq: number
+  name: string
+  typeLabel: string
+  sharePct: number
+  shareKind: 'estimated' | 'measured'
+  durationMs: number | null
+  rowRatio: number | null
+  maxSkewRatio: number | null
+  shuffleWriteBytes: number
+  diskBytesSpilled: number
+}
+
+export interface PerfUnifiedItem {
+  objectId: string
+  objectName: string
+  name: string
+  flowId: string | null
+  inLocalCatalog: boolean
+  dirPath: string
+  nodeCount: number
+  syncStatus: string
+  triggerType: string | null
+  hasOnline: boolean
+  runCount: number
+  runsPerDay: number
+  successCount: number
+  failedCount: number
+  canceledCount: number
+  unstableRate: number
+  latestStatus: string | null
+  latestSubmitTime: string | null
+  latestExecSec: number | null
+  avgExecSec: number
+  p50ExecSec: number
+  p90ExecSec: number
+  maxExecSec: number
+  volatilityRatio: number | null
+  avgDurationSec: number
+  avgQueueSec: number
+  p90QueueSec: number
+  avgQueueRatio: number
+  avgCpuTimeSec: number | null
+  p90CpuTimeSec: number | null
+  totalExecSec: number
+  totalCpuTimeSec: number
+  avgParallelism: number | null
+  daytimePeakRatio: number
+  peakHourHitRatio: number
+  execTrend: number[]
+  recentRuns: PerfOnlineRunRow[]
+  latestErrorFingerprint: PerfErrorFingerprint | null
+  triage: PerfOnlineTriage | null
+  localScore: number | null
+  localScoreKind: 'explain' | 'profile' | 'quick' | 'none'
+  latestRunId: number | null
+  latestRunMode: string | null
+  latestRunFinishedAt: string | null
+  localProfileMs: number | null
+  scoreDelta: number | null
+  riskCounts: PerfRiskCounts
+  topHotspot: PerfTopHotspot | null
+  topIssue: string
+  maxInputRows: number
+  outputCount: number
+  downstreamEtlCount: number
+  downstreamCards: number | null
+  downstreamPages: number | null
+  cardVerified: boolean
+  downstreamFetchedAt: string | null
+  governance: PerfGovernanceTag
+}
+
+export interface PerfUnifiedRankingsResponse {
+  available: boolean
+  onlineAvailable: boolean
+  error: string | null
+  warning?: string
+  days: number
+  totalTasks: number
+  etlCount: number
+  fetchedAt: string | null
+  cached: boolean
+  stale: boolean
+  triageCounts: Record<string, number>
+  hourlyProfile: PerfHourlyBucket[]
+  peakSummary: PerfPeakSummary | null
+  counts: {
+    total: number
+    onlineActive: number
+    core_slow: number
+    zombie_confirmed: number
+    high_freq_schedule: number
+    low_priority: number
+    cardCheckPending: number
+    highRisk: number
+    analyzed: number
+    profiled: number
+    failedOrUnstable: number
+  }
+  downstreamBatch?: PerfDownstreamBatchStatus
+  items: PerfUnifiedItem[]
+}
+
 export interface PerfOverview {
   spark: {
     listening: boolean
@@ -559,6 +763,7 @@ export interface PerfOverview {
   sync: PerfSyncStatus
   quickAudit?: PerfQuickAuditStatus
   batchExplain?: PerfBatchExplainStatus
+  downstreamBatch?: PerfDownstreamBatchStatus
   leaderboardCachedAt?: string | null
   analyzedFlowCount: number
   recentRuns: PerfRunSummary[]
@@ -682,17 +887,18 @@ export interface PerfEtlDetail {
   }
   inputs: PerfInputReadiness[]
   allInputsReady: boolean
+  downstream?: PerfDownstreamInfo
   runs: PerfRunSummary[]
 }
 
 export interface PerfOnlineRunRow {
   taskId: string | null
-  objectId: string | null
-  objectName: string | null
+  objectId?: string | null
+  objectName?: string | null
   status: string | null
   userName: string | null
   submitTime: string | null
-  runningTime: string | null
+  runningTime?: string | null
   finishedTime: string | null
   durationSec: number | null
   execSec?: number | null
@@ -700,6 +906,8 @@ export interface PerfOnlineRunRow {
   queueRatio?: number | null
   cpuTimeSec: number | null
   parallelism?: number | null
+  errorMessage?: string | null
+  errorFingerprint?: PerfErrorFingerprint | null
 }
 
 export interface PerfOnlineHistory {
@@ -711,16 +919,29 @@ export interface PerfOnlineHistory {
   avgDurationSec: number | null
   maxDurationSec: number | null
   avgExecSec?: number | null
+  p50ExecSec?: number | null
+  p90ExecSec?: number | null
   maxExecSec?: number | null
+  volatilityRatio?: number | null
   avgQueueSec?: number | null
+  p90QueueSec?: number | null
   avgQueueRatio?: number | null
   avgCpuTimeSec?: number | null
+  p90CpuTimeSec?: number | null
+  totalExecSec?: number | null
+  totalCpuTimeSec?: number | null
   avgParallelism?: number | null
   runCount?: number
+  runsPerDay?: number
   successCount?: number
   failedCount?: number
   canceledCount?: number
   unstableRate?: number
+  daytimePeakRatio?: number
+  peakHourHitRatio?: number
+  peakHoursLabel?: string | null
+  execTrend?: number[]
+  latestErrorFingerprint?: PerfErrorFingerprint | null
   triage?: PerfOnlineTriage | null
   cached?: boolean
   fetchedAt?: string | null
@@ -744,6 +965,7 @@ export interface PerfPlanFormatted {
   operatorCounts: Record<string, number>
   pushedFilters: { table: string; pushedFilters: string }[]
   windowWithoutPartition: boolean
+  planError?: string | null
 }
 
 export interface PerfPlanExtended {
@@ -2413,6 +2635,26 @@ export const api = {
     ),
   // ---- performance analysis (性能分析) ----
   perfOverview: () => call<PerfOverview>('GET', '/perf/overview'),
+  perfRankings: (days = 7, refresh = false) =>
+    call<PerfUnifiedRankingsResponse>('GET', `/perf/rankings?days=${days}${refresh ? '&refresh=true' : ''}`),
+  perfTaskError: (taskId: string, params: { flowId?: string; status?: string; refresh?: boolean } = {}) =>
+    call<PerfTaskErrorDetail>(
+      'GET',
+      `/perf/tasks/${encodeURIComponent(taskId)}/error` +
+        q({
+          ...(params.flowId ? { flowId: params.flowId } : {}),
+          ...(params.status ? { status: params.status } : {}),
+          ...(params.refresh ? { refresh: 'true' } : {}),
+        }),
+    ),
+  perfEtlDownstream: (flowId: string, refresh = false) =>
+    call<PerfDownstreamInfo>(
+      'GET',
+      `/perf/etls/${encodeURIComponent(flowId)}/downstream${refresh ? '?refresh=true' : ''}`,
+    ),
+  perfDownstreamBatchStatus: () => call<PerfDownstreamBatchStatus>('GET', '/perf/downstream/batch'),
+  perfDownstreamBatchStart: (b: { flowIds?: string[]; days?: number; limit?: number; forceRefresh?: boolean } = {}) =>
+    call<PerfDownstreamBatchStatus>('POST', '/perf/downstream/batch', b),
   perfLeaderboard: (days = 7, refresh = false) =>
     call<PerfLeaderboardResponse>('GET', `/perf/leaderboard?days=${days}${refresh ? '&refresh=true' : ''}`),
   perfQuickAuditList: (params: { dirPrefix?: string; filter?: 'all' | 'high_risk' | 'poor'; q?: string } = {}) =>
