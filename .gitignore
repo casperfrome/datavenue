@@ -1,0 +1,43 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# Local data & secrets
+data/
+# Local notes on Guandata's internal web APIs; raw samples they cite live under data/
+/docs/
+# Local business SQL templates, exports, and personal agent rules
+SQL模板/
+outputs/
+dingtalk-exports/
+AGENTS.md
+.env
+.env.*
+!.env.example
+*.pgpass
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Logs
+*.log
+npm-debug.log*
+
+# Claude Code local settings
+.claude/settings.local.json
