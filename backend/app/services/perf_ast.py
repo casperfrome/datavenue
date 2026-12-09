@@ -15,6 +15,8 @@ from .etl_sql import SPARK
 
 BROADCAST_THRESHOLD_BYTES = 10 * 1024 * 1024  # 10 MB (Spark default autoBroadcastJoinThreshold)
 LARGE_TABLE_ROWS = 200_000
+LARGE_FULL_SCAN_ROWS = 5_000_000
+HUGE_FULL_SCAN_ROWS = 30_000_000
 HUGE_PROBE_AUTO_LIMIT = 200_000_000
 DEFAULT_BYTES_PER_COL = 24
 MIN_ROW_BYTES = 32
@@ -989,6 +991,460 @@ def analyze_sql_ast(
         "cteSummary": cte_summary,
         "hasSelfLargeJoin": bool(vol.get("hasLargeJoin")),
     }
+
+
+# ---- Input-level Pushable Filter / Full-Scan AST & DAG Inspector ----
+
+def _is_pure_is_not_null(expr: exp.Expr) -> bool:
+    if isinstance(expr, exp.Paren):
+        return _is_pure_is_not_null(expr.this)
+    if isinstance(expr, exp.Not) and isinstance(expr.this, exp.Is):
+        return True
+    if isinstance(expr, exp.And):
+        return _is_pure_is_not_null(expr.this) and _is_pure_is_not_null(expr.expression)
+    if isinstance(expr, exp.Or):
+        return _is_pure_is_not_null(expr.this) and _is_pure_is_not_null(expr.expression)
+    return False
+
+
+def _expr_has_wrapped_col_func(expr: exp.Expr) -> bool:
+    for fn in expr.find_all(exp.Func):
+        if _func_name_lower(fn) in _WRAP_FILTER_FUNCS and _expr_has_column(fn):
+            return True
+    return False
+
+
+def _term_targets_aliases(term: exp.Expr, target_aliases: set[str], single_source: bool) -> bool:
+    cols = list(term.find_all(exp.Column))
+    if not cols:
+        return False
+    tables = {c.table.lower() for c in cols if c.table}
+    if tables:
+        return tables.issubset(target_aliases)
+    return single_source
+
+
+def _is_pushable_predicate_term(term: exp.Expr) -> tuple[bool, bool]:
+    """Return `(is_pushable, blocked_by_func)` for a single top-level WHERE AND term."""
+    if isinstance(term, exp.Paren):
+        return _is_pushable_predicate_term(term.this)
+    if not _expr_has_column(term):
+        return False, False
+    if _is_pure_is_not_null(term):
+        return False, False
+    # Subqueries cannot be pushed to Parquet file scan
+    if any(term.find_all((exp.Subquery, exp.Select))):
+        return False, False
+    if isinstance(term, exp.Or):
+        lp, lb = _is_pushable_predicate_term(term.this)
+        rp, rb = _is_pushable_predicate_term(term.expression)
+        if lp and rp:
+            return True, False
+        return False, bool(lb or rb)
+    if _expr_has_wrapped_col_func(term):
+        return False, True
+    # Arithmetic expressions on columns (e.g. col + 1 > 10) cannot be pushed to Parquet
+    if any(isinstance(sub, (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Mod)) and _expr_has_column(sub) for sub in term.walk()):
+        return False, True
+    # Standard comparisons / IN / BETWEEN / LIKE prefix / IS NULL
+    if isinstance(
+        term,
+        (
+            exp.EQ,
+            exp.NEQ,
+            exp.GT,
+            exp.GTE,
+            exp.LT,
+            exp.LTE,
+            exp.In,
+            exp.Between,
+            exp.Like,
+            exp.ILike,
+            exp.Is,
+            exp.Not,
+        ),
+    ):
+        return True, False
+    return False, False
+
+
+def _inspect_sql_alias_filter(
+    sql_text: str,
+    input_alias: str,
+) -> dict[str, Any]:
+    """Inspect a SQL_SCRIPT node for pushable filters, heavy ops, and passthrough status wrt `input_alias`."""
+    res: dict[str, Any] = {
+        "parsed": False,
+        "hasPushableFilter": False,
+        "blockedByFunc": False,
+        "hasWhere": False,
+        "isPassthrough": False,
+        "hasJoin": False,
+        "hasWindow": False,
+        "hasSelectStar": False,
+        "fragment": None,
+    }
+    if not sql_text or not sql_text.strip():
+        return res
+    sql_lines = sql_text.splitlines()
+    try:
+        stmts = [s for s in SPARK.parse(sql_text.strip().rstrip(";")) if s is not None]
+        query = next((s for s in reversed(stmts) if isinstance(s, exp.Query)), None)
+        if query is None:
+            return res
+        root_scope = build_scope(query)
+        if root_scope is None:
+            return res
+    except Exception:
+        return res
+
+    res["parsed"] = True
+    target_src = input_alias.lower()
+
+    # Track pure-projection CTEs that directly pass through `target_src` so outer WHERE counts as pushable.
+    passthrough_ctes: set[str] = set()
+    for cte in query.find_all(exp.CTE):
+        cname = (cte.alias_or_name or "").lower()
+        body = cte.this
+        if not cname or not isinstance(body, exp.Select):
+            continue
+        if (
+            not body.args.get("joins")
+            and not body.args.get("group")
+            and not body.args.get("distinct")
+            and not body.args.get("limit")
+            and not any(body.find_all(exp.Window))
+            and not any(body.find_all(exp.AggFunc))
+        ):
+            tbls = [t.name.lower() for t in body.find_all(exp.Table) if not t.db]
+            if len(tbls) == 1 and (tbls[0] == target_src or tbls[0] in passthrough_ctes):
+                if body.args.get("where") is None:
+                    passthrough_ctes.add(cname)
+
+    valid_source_names = {target_src} | passthrough_ctes
+    first_table_expr: exp.Expr | None = None
+    first_blocked_expr: exp.Expr | None = None
+    any_ref = False
+    all_refs_filtered = True
+    any_pushable = False
+    any_blocked = False
+    any_where = False
+    root_is_simple_passthrough = False
+
+    for scope in root_scope.traverse():
+        sel = scope.expression
+        if not isinstance(sel, exp.Select):
+            continue
+        local_aliases: set[str] = set()
+        for al, src_obj in scope.sources.items():
+            if isinstance(src_obj, exp.Table) and not src_obj.db:
+                if src_obj.name.lower() in valid_source_names:
+                    local_aliases.add(al.lower())
+                    if first_table_expr is None and src_obj.name.lower() == target_src:
+                        first_table_expr = src_obj
+        if not local_aliases:
+            continue
+
+        # Pure passthrough CTE definition itself is evaluated at its outer consumer scope(s)
+        if scope.is_cte and (scope.expression.parent and getattr(scope.expression.parent, "alias_or_name", "").lower() in passthrough_ctes):
+            continue
+
+        any_ref = True
+        joins = list(sel.args.get("joins") or [])
+        has_win = any(w for s_e in sel.expressions for w in s_e.find_all(exp.Window))
+        has_star = any(
+            isinstance(e, exp.Star) or (isinstance(e, exp.Column) and isinstance(e.this, exp.Star))
+            for e in sel.expressions
+        )
+        if joins:
+            res["hasJoin"] = True
+        if has_win:
+            res["hasWindow"] = True
+        if has_star:
+            res["hasSelectStar"] = True
+
+        single_src = len(scope.sources) == 1
+        scope_pushable = False
+        where_expr = sel.args.get("where")
+        if where_expr is not None:
+            for term in _collect_top_and_terms(where_expr.this):
+                if not _term_targets_aliases(term, local_aliases, single_src):
+                    continue
+                if not _is_pure_is_not_null(term) and _expr_has_column(term):
+                    any_where = True
+                is_push, is_blk = _is_pushable_predicate_term(term)
+                if is_push:
+                    scope_pushable = True
+                    any_pushable = True
+                elif is_blk:
+                    any_blocked = True
+                    if first_blocked_expr is None:
+                        first_blocked_expr = term
+
+        # Also check single-table constant filters in JOIN ON when pushable (INNER JOIN any side; LEFT JOIN right side only)
+        if not scope_pushable and joins:
+            for j in joins:
+                on_expr = j.args.get("on")
+                if on_expr is None:
+                    continue
+                side = (j.side or "").upper()
+                r_alias = (j.this.alias_or_name or "").lower() if isinstance(j.this, exp.Expr) else ""
+                for term in _collect_top_and_terms(on_expr):
+                    t_tabs = _expr_tables(term)
+                    if len(t_tabs) != 1:
+                        continue
+                    only_t = next(iter(t_tabs))
+                    if only_t not in local_aliases:
+                        continue
+                    if side == "LEFT" and only_t != r_alias:
+                        continue
+                    if side == "RIGHT" and only_t == r_alias:
+                        continue
+                    if side == "FULL":
+                        continue
+                    if not _is_pure_is_not_null(term) and _expr_has_column(term):
+                        any_where = True
+                    is_push, is_blk = _is_pushable_predicate_term(term)
+                    if is_push:
+                        scope_pushable = True
+                        any_pushable = True
+                    elif is_blk:
+                        any_blocked = True
+                        if first_blocked_expr is None:
+                            first_blocked_expr = term
+
+        if not scope_pushable:
+            all_refs_filtered = False
+
+        if (
+            scope is root_scope
+            and single_src
+            and not joins
+            and not has_win
+            and not sel.args.get("group")
+            and not sel.args.get("distinct")
+            and not sel.args.get("limit")
+            and not any(sel.find_all(exp.AggFunc))
+            and not scope_pushable
+            and not any_blocked
+        ):
+            root_is_simple_passthrough = True
+
+    res["hasPushableFilter"] = bool(any_ref and all_refs_filtered and any_pushable)
+    res["blockedByFunc"] = bool(any_blocked and not res["hasPushableFilter"])
+    res["hasWhere"] = any_where
+    res["isPassthrough"] = root_is_simple_passthrough
+    frag_target = first_blocked_expr if res["blockedByFunc"] else first_table_expr
+    if frag_target is not None:
+        span = _line_span(frag_target, len(sql_lines))
+        res["fragment"] = _build_fragment(
+            sql_lines,
+            span,
+            kind="where" if res["blockedByFunc"] else "scan",
+            label="过滤条件未能下推至 Parquet" if res["blockedByFunc"] else f"大表无过滤全表扫描 `{input_alias}`",
+        )
+    return res
+
+
+def _inspect_filter_rows_node(node: dict[str, Any]) -> tuple[bool, bool]:
+    """Return `(has_pushable_filter, blocked_by_func)` for a visual `FILTER_ROWS` node."""
+    step_sql = (node.get("stepSql") or node.get("sql") or "").strip()
+    if step_sql:
+        try:
+            stmts = [s for s in SPARK.parse(step_sql.rstrip(";")) if s is not None]
+            query = next((s for s in reversed(stmts) if isinstance(s, exp.Query)), None)
+            if isinstance(query, exp.Select) and query.args.get("where") is not None:
+                where_expr = query.args["where"]
+                any_push = False
+                any_blk = False
+                for term in _collect_top_and_terms(where_expr.this):
+                    is_push, is_blk = _is_pushable_predicate_term(term)
+                    if is_push:
+                        any_push = True
+                    elif is_blk:
+                        any_blk = True
+                return any_push, bool(any_blk and not any_push)
+        except Exception:
+            pass
+    # Fallback in quick mode (no compiled stepSql): inspect node_summary text if available
+    summary_lines = [str(x) for x in (node.get("summary") or []) if x]
+    if summary_lines:
+        joined = " ".join(summary_lines).lower()
+        if ("is not null" in joined or "不为空" in joined or "非空" in joined) and not re.search(
+            r"=|!=|<>|>|<|\bin\b|between|包含|等于|大于|小于|介于", joined
+        ):
+            return False, False
+    return True, False
+
+
+def inspect_input_pushable_filters(
+    etl_summary: dict[str, Any],
+    steps: list[dict[str, Any]],
+    volumes: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Inspect each `INPUT_DATASET` node via AST & DAG to determine pushable filtering and first consumer context."""
+    vols = volumes or {}
+    steps_by_id: dict[str, dict[str, Any]] = {s["id"]: s for s in (steps or []) if isinstance(s, dict) and s.get("id")}
+    # Merge any missing metadata from etl_summary["nodes"]
+    for n in etl_summary.get("nodes") or []:
+        nid = n.get("id")
+        if nid and nid not in steps_by_id:
+            steps_by_id[nid] = n
+
+    consumers_by_id: dict[str, list[str]] = {nid: [] for nid in steps_by_id}
+    for nid, st in steps_by_id.items():
+        for src in st.get("sources") or []:
+            sid = src["id"] if isinstance(src, dict) else src
+            if sid in consumers_by_id and nid not in consumers_by_id[sid]:
+                consumers_by_id[sid].append(nid)
+    for nid, st in steps_by_id.items():
+        for cid in st.get("consumerIds") or []:
+            if cid in steps_by_id and cid not in consumers_by_id.setdefault(nid, []):
+                consumers_by_id[nid].append(cid)
+
+    # Sort consumer lists by step seq for deterministic first-consumer attribution
+    for nid in consumers_by_id:
+        consumers_by_id[nid].sort(key=lambda cid: int(steps_by_id[cid].get("seq") or 999999))
+
+    def _alias_for(parent_id: str, child_node: dict[str, Any]) -> str:
+        for idx, src in enumerate(child_node.get("sources") or [], 1):
+            if isinstance(src, dict) and src.get("id") == parent_id:
+                return str(src.get("alias") or f"input{idx}")
+            if isinstance(src, str) and src == parent_id:
+                return f"input{idx}"
+        return "input1"
+
+    def _trace_from(
+        parent_id: str,
+        visited: set[str],
+    ) -> dict[str, Any]:
+        cids = consumers_by_id.get(parent_id) or []
+        if not cids:
+            return {
+                "hasPushableFilter": False,
+                "blockedByFunc": False,
+                "hasWhere": False,
+                "firstConsumerStepId": None,
+                "entersHeavyOp": False,
+                "isLargeJoin": False,
+                "fragment": None,
+            }
+
+        all_paths_filtered = True
+        any_blocked = False
+        any_where = False
+        any_heavy = False
+        any_large_join = False
+        first_unfiltered_step: str | None = None
+        first_fragment: dict[str, Any] | None = None
+
+        for cid in cids:
+            if cid in visited:
+                continue
+            child = steps_by_id.get(cid)
+            if not child:
+                continue
+            ctype = str(child.get("type") or "")
+            cvol = vols.get(cid) or {}
+            col_cnt = int(child.get("columnCount") or cvol.get("columnCount") or 0)
+            c_large_join = bool(cvol.get("hasLargeJoin")) or (
+                ctype in ("JOIN_DATA", "SQL_SCRIPT") and int(cvol.get("largeSourceCount") or 0) >= 2
+            )
+
+            if ctype == "FILTER_ROWS":
+                is_push, is_blk = _inspect_filter_rows_node(child)
+                if is_push:
+                    continue
+                all_paths_filtered = False
+                any_blocked = any_blocked or is_blk
+                if first_unfiltered_step is None:
+                    first_unfiltered_step = cid
+                continue
+
+            if ctype in ("SELECT_COLUMNS", "CALCULATOR", "VALUE_MAPPER", "SINGLE_VALUE_MAPPER"):
+                sub = _trace_from(cid, visited | {cid})
+                if sub["hasPushableFilter"]:
+                    continue
+                all_paths_filtered = False
+                any_blocked = any_blocked or sub["blockedByFunc"]
+                any_where = any_where or sub["hasWhere"]
+                any_heavy = any_heavy or sub["entersHeavyOp"] or (col_cnt >= 50)
+                any_large_join = any_large_join or sub["isLargeJoin"]
+                if first_unfiltered_step is None:
+                    first_unfiltered_step = sub["firstConsumerStepId"] or cid
+                if first_fragment is None and sub.get("fragment"):
+                    first_fragment = sub["fragment"]
+                continue
+
+            if ctype == "SQL_SCRIPT":
+                alias = _alias_for(parent_id, child)
+                sql_info = _inspect_sql_alias_filter(child.get("sql") or child.get("stepSql") or "", alias)
+                if sql_info["hasPushableFilter"]:
+                    continue
+                if sql_info["isPassthrough"] and (consumers_by_id.get(cid) or []):
+                    sub = _trace_from(cid, visited | {cid})
+                    if sub["hasPushableFilter"]:
+                        continue
+                    all_paths_filtered = False
+                    any_blocked = any_blocked or sql_info["blockedByFunc"] or sub["blockedByFunc"]
+                    any_where = any_where or sql_info["hasWhere"] or sub["hasWhere"]
+                    wide_star = bool(sql_info["hasSelectStar"] and col_cnt >= 30) or col_cnt >= 50
+                    any_heavy = any_heavy or sub["entersHeavyOp"] or wide_star
+                    any_large_join = any_large_join or c_large_join or sub["isLargeJoin"]
+                    if first_unfiltered_step is None:
+                        first_unfiltered_step = cid
+                    if first_fragment is None:
+                        first_fragment = sql_info.get("fragment") or sub.get("fragment")
+                    continue
+
+                all_paths_filtered = False
+                any_blocked = any_blocked or sql_info["blockedByFunc"]
+                any_where = any_where or sql_info["hasWhere"]
+                wide_star = bool(sql_info["hasSelectStar"] and col_cnt >= 30) or col_cnt >= 50
+                heavy_here = bool(sql_info["hasJoin"] or sql_info["hasWindow"] or wide_star or c_large_join)
+                any_heavy = any_heavy or heavy_here
+                any_large_join = any_large_join or c_large_join
+                if first_unfiltered_step is None:
+                    first_unfiltered_step = cid
+                if first_fragment is None and sql_info.get("fragment"):
+                    first_fragment = sql_info["fragment"]
+                continue
+
+            # Other compute / output nodes (JOIN_DATA, GROUP_BY, APPEND_ROWS, REMOVE_DUPLICATES, OUTPUT_DATASET...)
+            all_paths_filtered = False
+            heavy_here = bool(
+                ctype in ("JOIN_DATA", "COLLAPSE_COLUMNS", "UNCOLLAPSE_COLUMNS")
+                or c_large_join
+                or col_cnt >= 50
+            )
+            any_heavy = any_heavy or heavy_here
+            any_large_join = any_large_join or c_large_join
+            if first_unfiltered_step is None and ctype != "INPUT_DATASET":
+                first_unfiltered_step = cid
+
+        return {
+            "hasPushableFilter": all_paths_filtered,
+            "blockedByFunc": any_blocked,
+            "hasWhere": any_where,
+            "firstConsumerStepId": first_unfiltered_step,
+            "entersHeavyOp": any_heavy,
+            "isLargeJoin": any_large_join,
+            "fragment": first_fragment,
+        }
+
+    results: dict[str, dict[str, Any]] = {}
+    for nid, st in steps_by_id.items():
+        if st.get("type") != "INPUT_DATASET":
+            continue
+        tr = _trace_from(nid, {nid})
+        results[nid] = {
+            "nodeId": nid,
+            "dsId": st.get("inputDsId") or "",
+            "datasetName": st.get("name") or st.get("inputDsId") or nid,
+            "sparkTable": st.get("sparkTable") or "",
+            **tr,
+        }
+    return results
 
 
 # ---- P1 Online Read-Only Probe Candidate Generator ----

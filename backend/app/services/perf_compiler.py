@@ -12,8 +12,12 @@ from sqlglot.tokens import TokenType
 from .catalog import node_summary, output_ids, topo_order
 from .etl_sql import SPARK, EtlScript, output_name, q
 from .perf_ast import (
+    HUGE_FULL_SCAN_ROWS,
+    LARGE_FULL_SCAN_ROWS,
     LARGE_TABLE_ROWS,
+    classify_scale,
     format_rows_cn,
+    inspect_input_pushable_filters,
     volume_cost_multiplier,
 )
 
@@ -1006,6 +1010,65 @@ def _has_select_star(sql_text: str) -> bool:
     return bool(re.search(r"\bSELECT\s+(?:DISTINCT\s+)?(?:[A-Za-z0-9_`]+\.)?\*", cleaned, re.I))
 
 
+def _normalize_spark_table_key(raw: str | None) -> str:
+    text = str(raw or "").strip().replace("`", "").lower()
+    if text.startswith("spark_catalog."):
+        text = text[len("spark_catalog.") :]
+    return text
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch in "([":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")]":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            item = "".join(buf).strip()
+            if item:
+                parts.append(item)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _is_non_effective_pushed_atom(atom: str) -> bool:
+    s = (atom or "").strip()
+    if not s:
+        return True
+    if re.fullmatch(r"isnotnull\s*\(.*\)", s, re.I | re.S):
+        return True
+    m = re.fullmatch(r"(?:and|or)\s*\((.*)\)", s, re.I | re.S)
+    if m:
+        inner_parts = _split_top_level_commas(m.group(1))
+        return bool(inner_parts) and all(_is_non_effective_pushed_atom(p) for p in inner_parts)
+    return False
+
+
+def _has_effective_pushed_filter(pf_str: str | None) -> bool:
+    """Return True iff Spark `PushedFilters` contains at least one non-IsNotNull business predicate."""
+    raw = str(pf_str or "").strip()
+    if not raw or raw == "[]":
+        return False
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1].strip()
+    if not raw:
+        return False
+    items = _split_top_level_commas(raw)
+    if not items:
+        return False
+    return any(not _is_non_effective_pushed_atom(it) for it in items)
+
+
 _BASE_PENALTY: dict[str, float] = {"high": 20.0, "medium": 8.0, "info": 2.0}
 _CODE_CAP: dict[str, float] = {"high": 36.0, "medium": 18.0, "info": 6.0}
 _TRACKED_DIFF_OPS = (
@@ -1478,6 +1541,216 @@ def diagnose_etl_v2(
                     evidence=f"inputRows={in_rows}, outputRows=0（样本模式）",
                     category="skew",
                 )
+
+    # 1c. Rule 12: Large-table full scan without effective Parquet pushdown filter
+    input_filter_map = inspect_input_pushable_filters(etl_summary, steps, vols)
+    input_nodes = [s for s in steps if s.get("type") == "INPUT_DATASET"]
+    if not input_nodes:
+        input_nodes = [n for n in (etl_summary.get("nodes") or []) if n.get("type") == "INPUT_DATASET"]
+
+    # Gather Spark Scan PushedFilters across primary chain plan and any multi-output plans
+    chain_scan_entries: list[dict[str, str]] = []
+    chain_fmt_pfs = (chain_plan.get("formatted") or {}).get("pushedFilters") or []
+    if isinstance(chain_fmt_pfs, list):
+        chain_scan_entries.extend(x for x in chain_fmt_pfs if isinstance(x, dict))
+    for out_item in chain_plan.get("outputs") or []:
+        if not isinstance(out_item, dict):
+            continue
+        for pf_item in out_item.get("pushedFilters") or []:
+            if isinstance(pf_item, dict) and pf_item not in chain_scan_entries:
+                chain_scan_entries.append(pf_item)
+
+    # Precompute bare table suffix uniqueness across input nodes for safe fallback matching
+    input_norm_keys: dict[str, str] = {}
+    bare_counts: dict[str, int] = {}
+    for in_n in input_nodes:
+        nk = _normalize_spark_table_key(in_n.get("sparkTable"))
+        if nk:
+            input_norm_keys[in_n["id"]] = nk
+            bare = nk.rsplit(".", 1)[-1]
+            bare_counts[bare] = bare_counts.get(bare, 0) + 1
+
+    def _match_scans_for_key(entries: list[dict[str, str]], norm_key: str) -> list[dict[str, str]]:
+        if not norm_key or not entries:
+            return []
+        exact = [e for e in entries if _normalize_spark_table_key(e.get("table")) == norm_key]
+        if exact:
+            return exact
+        bare = norm_key.rsplit(".", 1)[-1]
+        if bare and bare_counts.get(bare, 0) == 1:
+            return [e for e in entries if _normalize_spark_table_key(e.get("table")).rsplit(".", 1)[-1] == bare]
+        return []
+
+    full_scan_by_target: dict[str | None, list[dict[str, Any]]] = {}
+    sev_order_map = {"high": 0, "medium": 1, "info": 2}
+    _HEAVY_PLAN_OPS = {
+        "SortMergeJoin",
+        "ShuffledHashJoin",
+        "BroadcastHashJoin",
+        "BroadcastNestedLoopJoin",
+        "CartesianProduct",
+        "Window",
+    }
+
+    for in_n in input_nodes:
+        nid = in_n["id"]
+        ds_id = in_n.get("inputDsId") or ""
+        rows = int(input_rows_by_id.get(ds_id) or (vols.get(nid) or {}).get("estimatedRows") or 0)
+        if rows < LARGE_FULL_SCAN_ROWS:
+            continue
+
+        ast_info = input_filter_map.get(nid) or {}
+        target_step_id = ast_info.get("firstConsumerStepId")
+        target_step = steps_by_id.get(target_step_id) if target_step_id else None
+        norm_key = input_norm_keys.get(nid, "")
+
+        matched_scans = _match_scans_for_key(chain_scan_entries, norm_key)
+        scan_source = "chain"
+        if not matched_scans and target_step is not None:
+            step_pfs = ((target_step.get("plan") or {}).get("pushedFilters") or [])
+            matched_scans = _match_scans_for_key(step_pfs, norm_key)
+            scan_source = "step"
+
+        if matched_scans:
+            unfiltered = [sc for sc in matched_scans if not _has_effective_pushed_filter(sc.get("pushedFilters"))]
+            if not unfiltered:
+                continue
+            pf_raw = str(unfiltered[0].get("pushedFilters") or "[]").strip() or "[]"
+            blocked_by_func = bool(ast_info.get("blockedByFunc") or ast_info.get("hasWhere"))
+            ev_detail = f"PushedFilters={pf_raw}" + ("（WHERE 未下推）" if blocked_by_func else "")
+        else:
+            if ast_info.get("hasPushableFilter"):
+                continue
+            blocked_by_func = bool(ast_info.get("blockedByFunc"))
+            scan_source = "ast"
+            ev_detail = "WHERE 套用函数无法下推至 Parquet" if blocked_by_func else "未检出有效过滤条件"
+
+        is_huge = rows >= HUGE_FULL_SCAN_ROWS
+        t_vol = vols.get(target_step_id) if target_step_id else None
+        t_ops = ((target_step.get("plan") or {}).get("operatorCounts") or {}) if target_step else {}
+        is_large_join = bool(
+            ast_info.get("isLargeJoin")
+            or (t_vol and (t_vol.get("hasLargeJoin") or int(t_vol.get("largeSourceCount") or 0) >= 2))
+        )
+        enters_heavy = bool(
+            ast_info.get("entersHeavyOp")
+            or is_large_join
+            or any(t_ops.get(op, 0) > 0 for op in _HEAVY_PLAN_OPS)
+            or (target_step and int(target_step.get("columnCount") or 0) >= 50)
+        )
+
+        if is_huge and is_large_join:
+            sev = "high"
+        elif is_huge or enters_heavy:
+            sev = "medium"
+        else:
+            sev = "info"
+
+        ds_name = (
+            next((s.get("datasetName") for s in input_sources if s.get("datasetId") == ds_id and s.get("datasetName")), None)
+            or in_n.get("name")
+            or ds_id
+            or nid
+        )
+        full_scan_by_target.setdefault(target_step_id, []).append(
+            {
+                "dsId": ds_id,
+                "datasetName": ds_name,
+                "rows": rows,
+                "severity": sev,
+                "blockedByFunc": blocked_by_func,
+                "isLargeJoin": is_large_join,
+                "entersHeavy": enters_heavy,
+                "scanSource": scan_source,
+                "evidenceDetail": ev_detail,
+                "fragment": ast_info.get("fragment"),
+            }
+        )
+
+    for target_step_id, items in full_scan_by_target.items():
+        # Deduplicate repeated input nodes of the same dataset hitting the same consumer step
+        dedup_by_ds: dict[str, dict[str, Any]] = {}
+        for it in items:
+            dk = it["dsId"] or it["datasetName"]
+            prev_it = dedup_by_ds.get(dk)
+            if prev_it is None or sev_order_map[it["severity"]] < sev_order_map[prev_it["severity"]]:
+                dedup_by_ds[dk] = it
+        hits = sorted(dedup_by_ds.values(), key=lambda x: (sev_order_map[x["severity"]], -x["rows"]))
+
+        top_sev = hits[0]["severity"]
+        max_rows = max(h["rows"] for h in hits)
+        any_blocked = any(h["blockedByFunc"] for h in hits)
+        any_large_join = any(h["isLargeJoin"] for h in hits)
+        any_heavy = any(h["entersHeavy"] for h in hits)
+        frag = next((h["fragment"] for h in hits if h.get("fragment")), None)
+
+        tbl_labels = [f"{h['datasetName']}({format_rows_cn(h['rows'])})" for h in hits[:3]]
+        more_txt = f" 等 {len(hits)} 张" if len(hits) > 3 else ""
+        tbl_summary = "、".join(tbl_labels) + more_txt
+
+        if len(hits) == 1:
+            reason_tag = "过滤未能下推" if any_blocked else "无下推过滤全表扫描"
+            title = f"大表{reason_tag}：{tbl_summary}"
+        else:
+            title = f"多张大表无有效下推全表扫描：{tbl_summary}"
+
+        if any_blocked:
+            plain = (
+                f"输入大表「{tbl_summary}」虽写了 WHERE 条件，但未能下推到 Parquet 文件读取层（常见于列套函数/表达式），"
+                "Spark 仍需全量扫描底层数据后再逐行过滤。"
+            )
+            suggestion = (
+                "将过滤列上的函数改写到常量侧（如将 date_format/substr 改为日期区间 >= AND <），"
+                "确认 Spark PushedFilters 出现有效日期或业务键下推条件。"
+            )
+        elif any_large_join:
+            plain = (
+                f"超大规模表「{tbl_summary}」未命中有效 Parquet 下推过滤（仅空值保护或无 WHERE），"
+                "直接全量参与多路大表关联，I/O 扫描与 Shuffle 开销极大。"
+            )
+            suggestion = (
+                "优先核实业务是否需要全历史周期；尽量在源表扫描侧补充业务日期/状态等可下推过滤条件，"
+                "裁剪无关列后再进关联，或改用上游已聚合汇总表/按日期增量重算。"
+            )
+        elif any_heavy:
+            plain = (
+                f"大表「{tbl_summary}」未命中有效 Parquet 下推过滤，直接全量进入 JOIN / 窗口或宽表透传计算，"
+                "容易显著拉高整体扫描与内存开销。"
+            )
+            suggestion = (
+                "核实业务时间范围与状态边界，尽早补充可下推的 WHERE 过滤条件并显式裁剪冗余列；"
+                "若确实需要全历史数据，建议评估增量更新或上游预聚合。"
+            )
+        else:
+            plain = (
+                f"大表「{tbl_summary}」当前未检出有效 Parquet 下推过滤（直接扫描全表历史数据）。"
+                "若业务确实需要全周期累计则属正常，否则存在明显无效扫描浪费。"
+            )
+            suggestion = "请核实是否仅需近 N 天/指定业务状态数据；如是，建议补充可下推过滤条件或复用上游汇总层。"
+
+        ev_parts = [f"{h['datasetName']}({format_rows_cn(h['rows'])}): {h['evidenceDetail']}" for h in hits[:3]]
+        target_step = steps_by_id.get(target_step_id) if target_step_id else None
+        if target_step is not None:
+            t_step_name = f"第 {target_step['seq']} 步 · {target_step['name']}"
+            scale_info = None
+        else:
+            t_step_name = "全局扫描"
+            scale_info = classify_scale(max_rows)
+
+        add(
+            top_sev,
+            "LARGE_TABLE_FULL_SCAN",
+            title,
+            target_step_id if target_step is not None else None,
+            t_step_name,
+            plain,
+            suggestion,
+            evidence="；".join(ev_parts),
+            category="shuffle",
+            fragment=frag,
+            scale_override=scale_info["scaleWeight"] if scale_info else None,
+            scale_label_override=scale_info["label"] if scale_info else None,
+        )
 
     # 2. P1 Online Read-Only Probe findings (real production skew & fanout proof!)
     for pr in probe_results or []:

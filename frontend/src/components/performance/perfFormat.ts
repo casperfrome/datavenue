@@ -1,4 +1,4 @@
-import type { PerfStepResult } from '../../api'
+import type { PerfOwnerMatchStatus, PerfStepResult, PerfWritebackTask } from '../../api'
 
 export const CATEGORY_LABELS: Record<string, string> = {
   plan: '计划结构',
@@ -74,6 +74,59 @@ export function scoreTone(score: number): 'good' | 'warn' | 'bad' {
   if (score >= 80) return 'good'
   if (score >= 50) return 'warn'
   return 'bad'
+}
+
+export function ownerStatusMeta(status: PerfOwnerMatchStatus | undefined): {
+  label: string
+  cls: 'ok' | 'warn' | 'bad' | 'sample' | 'muted'
+} {
+  if (status === 'matched' || status === 'normalized_matched') return { label: '已匹配', cls: 'ok' }
+  if (status === 'manual') return { label: '已校准', cls: 'sample' }
+  if (status === 'ambiguous') return { label: '同名待确认', cls: 'warn' }
+  if (status === 'unmatched') return { label: '未匹配/可能已离职', cls: 'bad' }
+  if (status === 'dws_unavailable') return { label: '需登录 dws', cls: 'warn' }
+  return { label: '待同步', cls: 'muted' }
+}
+
+const WRITEBACK_SHORT_LABELS: Record<string, string> = {
+  db: 'DB',
+  feishu_spreadsheet: '飞书表格',
+  feishu_bitable: '飞书多维表',
+  feishu: '飞书',
+  other: '其他',
+}
+
+export function formatWritebackTypeSummary(typeCounts: Record<string, number> | undefined): string {
+  if (!typeCounts) return ''
+  const order = ['db', 'feishu_spreadsheet', 'feishu_bitable', 'feishu', 'other']
+  const parts: string[] = []
+  const seen = new Set<string>()
+  for (const key of [...order, ...Object.keys(typeCounts)]) {
+    if (seen.has(key)) continue
+    seen.add(key)
+    const cnt = Number(typeCounts[key] || 0)
+    if (cnt <= 0) continue
+    parts.push(WRITEBACK_SHORT_LABELS[key] || key)
+  }
+  return parts.join('·')
+}
+
+export function formatWritebackTooltip(
+  count: number,
+  typeCounts: Record<string, number> | undefined,
+  tasks: PerfWritebackTask[] | undefined,
+): string {
+  const lines = [`关联数据回写任务：${count} 个`]
+  const summary = formatWritebackTypeSummary(typeCounts)
+  if (summary) lines.push(`目标类型：${summary}`)
+  for (const t of (tasks || []).slice(0, 8)) {
+    const st = t.status ? ` [${t.status}]` : ''
+    lines.push(`· ${t.name}（${t.typeLabel}${st}）`)
+  }
+  if ((tasks?.length || 0) > 8) {
+    lines.push(`… 共 ${count} 个回写任务`)
+  }
+  return lines.join('\n')
 }
 
 export interface PlainMetricSentence {

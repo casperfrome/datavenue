@@ -2,42 +2,56 @@ import {
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
+  Building2,
   ChevronDown,
   ChevronRight,
   Clock,
   Cpu,
   GitCompareArrows,
+  History,
+  Loader2,
   Radar,
   RefreshCw,
   ShieldAlert,
   TrendingUp,
+  User,
 } from 'lucide-react'
 import { useMemo, useState } from 'react'
-import type { PerfDiagnostic, PerfOnlineHistory, PerfRunDetail } from '../../api'
+import type { PerfAuditHistory, PerfDiagnostic, PerfOnlineHistory, PerfOwnerInfo, PerfRunDetail } from '../../api'
 import EChart, { type MonitorChartOption } from '../monitor/EChart'
 import PerfMetricHelp from './PerfMetricHelp'
-import { fmtCpuHours, fmtMs, fmtSec, scoreTone } from './perfFormat'
+import { fmtCpuHours, fmtMs, fmtSec, fmtTimeFull, fmtTimeShort, ownerStatusMeta, scoreTone } from './perfFormat'
 
 interface Props {
   run: PerfRunDetail
+  owner?: PerfOwnerInfo | null
+  auditHistory?: PerfAuditHistory | null
+  auditLoading?: boolean
   online: PerfOnlineHistory | null | undefined
   computeStepCount: number
   globalDiags: PerfDiagnostic[]
   refreshingOnline?: boolean
   onRefreshOnline?: () => void
+  onRefreshAudit?: () => void
+  onEditOwner?: () => void
   onJumpProbe?: () => void
 }
 
 export default function PerfSummaryHeader({
   run,
+  owner,
+  auditHistory,
+  auditLoading,
   online,
   computeStepCount,
   globalDiags,
   refreshingOnline,
   onRefreshOnline,
+  onRefreshAudit,
+  onEditOwner,
   onJumpProbe,
 }: Props) {
-  const [drawer, setDrawer] = useState<'none' | 'trend' | 'diff' | 'global'>('none')
+  const [drawer, setDrawer] = useState<'none' | 'trend' | 'diff' | 'global' | 'audit'>('none')
 
   const tone = scoreTone(run.riskScore)
   const highCnt = run.riskCounts?.high ?? 0
@@ -97,7 +111,18 @@ export default function PerfSummaryHeader({
     } as MonitorChartOption
   }, [online])
 
-  const toggleDrawer = (target: 'trend' | 'diff' | 'global') => {
+  const latestAudit = auditHistory?.latest ?? null
+  const auditDiffersFromOwner = Boolean(
+    latestAudit &&
+      owner &&
+      ((latestAudit.ownerKey && owner.ownerKey && latestAudit.ownerKey !== owner.ownerKey) ||
+        (!latestAudit.ownerKey &&
+          latestAudit.displayName &&
+          owner.displayName &&
+          latestAudit.displayName !== owner.displayName)),
+  )
+
+  const toggleDrawer = (target: 'trend' | 'diff' | 'global' | 'audit') => {
     setDrawer((prev) => (prev === target ? 'none' : target))
   }
 
@@ -149,6 +174,81 @@ export default function PerfSummaryHeader({
 
           {/* Compact plain metrics strip */}
           <div className="perf-conclusion-metrics">
+            {owner && (
+              <span
+                className={'perf-kv-pill perf-owner-summary-pill' + (onEditOwner ? ' clickable' : '')}
+                onClick={onEditOwner}
+                title={
+                  `责任人：${owner.displayName}` +
+                  (owner.guanName && owner.guanName !== owner.displayName ? `（观远：${owner.guanName}）` : '') +
+                  (owner.depts.length > 0 ? `\n部门：${owner.depts.map((d) => d.deptPathName || d.deptName).join('；')}` : '') +
+                  (owner.title ? `\n岗位：${owner.title}` : '') +
+                  (onEditOwner ? '\n点击可校准责任人与部门映射' : '')
+                }
+              >
+                <User size={12} className="muted" />
+                <span>责任人</span>
+                <b>{owner.displayName}</b>
+                <Building2 size={11} className="muted" />
+                {owner.depts.length > 0 ? (
+                  <span>{owner.depts.map((d) => d.deptPathName || d.deptName).join('；')}</span>
+                ) : (
+                  <span className="muted">{ownerStatusMeta(owner.matchStatus).label}</span>
+                )}
+                {owner.title && <span className="muted">· {owner.title}</span>}
+              </span>
+            )}
+            {auditLoading && !auditHistory ? (
+              <span className="perf-kv-pill muted">
+                <Loader2 size={11} className="spin" />
+                查最近修改…
+              </span>
+            ) : latestAudit ? (
+              <span
+                className={
+                  'perf-kv-pill perf-audit-summary-pill clickable' +
+                  (drawer === 'audit' ? ' on' : '') +
+                  (auditDiffersFromOwner ? ' differs' : '')
+                }
+                onClick={() => toggleDrawer('audit')}
+                title={
+                  `最近${latestAudit.actionLabel}：${latestAudit.displayName}` +
+                  (latestAudit.userName && latestAudit.userName !== latestAudit.displayName
+                    ? `（观远：${latestAudit.userName}）`
+                    : '') +
+                  (latestAudit.primaryDeptPath ? `\n部门：${latestAudit.primaryDeptPath}` : '') +
+                  `\n时间：${fmtTimeFull(latestAudit.eventTime)}` +
+                  (auditDiffersFromOwner ? '\n与任务初始责任人不同，点击展开近 10 条修改记录排查波动归因' : '\n点击展开近 10 条修改记录')
+                }
+              >
+                <History size={12} className="muted" />
+                <span>最近保存</span>
+                <b>{latestAudit.displayName}</b>
+                {latestAudit.primaryLeafDept && (
+                  <span className="muted">({latestAudit.primaryLeafDept})</span>
+                )}
+                {auditDiffersFromOwner && <span className="perf-mini-tag warn">非责任人</span>}
+                <span className="muted">{fmtTimeShort(latestAudit.eventTime)}</span>
+              </span>
+            ) : auditHistory?.available ? (
+              <span
+                className="perf-kv-pill muted clickable"
+                onClick={() => onRefreshAudit?.()}
+                title={`近 ${auditHistory.retentionDays} 天审计日志中暂无保存/编辑记录，点击重查`}
+              >
+                <History size={11} />
+                近{auditHistory.retentionDays}天无修改记录
+              </span>
+            ) : auditHistory?.error ? (
+              <span
+                className="perf-kv-pill muted clickable"
+                onClick={() => onRefreshAudit?.()}
+                title={`${auditHistory.error}\n点击重试`}
+              >
+                <History size={11} />
+                修改记录暂不可用（重试）
+              </span>
+            ) : null}
             {online?.available && (online.runCount || online.runs?.length) ? (
               <>
                 <span className="perf-kv-pill">
@@ -223,6 +323,17 @@ export default function PerfSummaryHeader({
                   <ShieldAlert size={12} />
                   全局与调度建议 ({globalDiags.length})
                   {drawer === 'global' ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                </button>
+              )}
+              {(auditHistory?.records?.length || 0) > 0 && (
+                <button
+                  type="button"
+                  className={'perf-inline-toggle' + (drawer === 'audit' ? ' on' : '')}
+                  onClick={() => toggleDrawer('audit')}
+                >
+                  <History size={12} />
+                  近期修改 ({auditHistory!.records.length})
+                  {drawer === 'audit' ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
                 </button>
               )}
               {onRefreshOnline && (
@@ -346,6 +457,92 @@ export default function PerfSummaryHeader({
               </div>
             ))}
           </div>
+        </div>
+      )}
+
+      {/* Collapsible Drawer D: Recent Audit Modification History (<= 10) */}
+      {drawer === 'audit' && auditHistory && auditHistory.records.length > 0 && (
+        <div className="perf-sub-drawer">
+          <div className="perf-sub-drawer-head">
+            <span>
+              近 {auditHistory.retentionDays} 天观远审计修改记录（最近 {auditHistory.records.length} 条
+              {auditHistory.totalCount > auditHistory.records.length ? ` / 共 ${auditHistory.totalCount} 条` : ''}）
+            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              {auditHistory.warning && <span className="small muted">{auditHistory.warning}</span>}
+              {auditHistory.fetchedAt && (
+                <span className="small muted">
+                  {auditHistory.cached ? '缓存于 ' : '拉取于 '}
+                  {fmtTimeShort(auditHistory.fetchedAt)}
+                </span>
+              )}
+              {onRefreshAudit && (
+                <button
+                  type="button"
+                  className="perf-inline-btn"
+                  disabled={auditLoading}
+                  onClick={onRefreshAudit}
+                >
+                  <RefreshCw size={10} className={auditLoading ? 'spin' : ''} style={{ verticalAlign: -1, marginRight: 2 }} />
+                  {auditLoading ? '刷新中…' : '强制刷新'}
+                </button>
+              )}
+            </div>
+          </div>
+          <table className="perf-table perf-audit-table">
+            <thead>
+              <tr>
+                <th style={{ width: 155 }}>操作时间</th>
+                <th style={{ width: 95 }}>动作</th>
+                <th style={{ width: 140 }}>修改人</th>
+                <th>所属部门</th>
+                <th style={{ width: 90 }}>来源端</th>
+              </tr>
+            </thead>
+            <tbody>
+              {auditHistory.records.map((rec, idx) => {
+                const isDiffOwner = Boolean(
+                  owner &&
+                    ((rec.ownerKey && owner.ownerKey && rec.ownerKey !== owner.ownerKey) ||
+                      (!rec.ownerKey && rec.displayName && owner.displayName && rec.displayName !== owner.displayName)),
+                )
+                return (
+                  <tr key={`${rec.eventTime}-${rec.action}-${idx}`}>
+                    <td style={{ fontVariantNumeric: 'tabular-nums' }}>{fmtTimeFull(rec.eventTime)}</td>
+                    <td>
+                      <span
+                        className={
+                          'perf-pill ' +
+                          (rec.action === 'saveEtl' || rec.action === '保存ETL' ? 'sample' : 'muted')
+                        }
+                      >
+                        {rec.actionLabel}
+                      </span>
+                    </td>
+                    <td>
+                      <span style={{ fontWeight: 600 }}>{rec.displayName}</span>
+                      {rec.userName && rec.userName !== rec.displayName && (
+                        <span className="small muted"> ({rec.userName})</span>
+                      )}
+                      {isDiffOwner && (
+                        <span className="perf-mini-tag warn" style={{ marginLeft: 4 }}>非责任人</span>
+                      )}
+                    </td>
+                    <td>
+                      {rec.primaryDeptPath ? (
+                        <span className="small">{rec.primaryDeptPath}</span>
+                      ) : (
+                        <span className="small muted">—</span>
+                      )}
+                    </td>
+                    <td>
+                      <span className="small muted">{rec.clientSource || '—'}</span>
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
         </div>
       )}
     </div>

@@ -1,10 +1,13 @@
 import {
+  Building2,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Database,
   Gauge,
+  History,
   Loader2,
+  Pencil,
   Play,
   Radar,
   RefreshCw,
@@ -12,6 +15,7 @@ import {
   Sparkles,
   Trash2,
   TriangleAlert,
+  User,
   X,
   Zap,
 } from 'lucide-react'
@@ -19,13 +23,24 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   api,
   errorText,
+  type PerfAuditHistory,
   type PerfDownstreamInfo,
   type PerfEtlDetail,
   type PerfInputReadiness,
   type PerfOnlineHistory,
+  type PerfOwnerInfo,
   type PerfRunDetail,
 } from '../../api'
+import PerfHoverTip from './PerfHoverTip'
+import PerfOwnerEditModal from './PerfOwnerEditModal'
 import PerfReportView from './PerfReportView'
+import {
+  fmtTimeFull,
+  fmtTimeShort,
+  formatWritebackTooltip,
+  formatWritebackTypeSummary,
+  ownerStatusMeta,
+} from './perfFormat'
 
 function fmtTime(iso: string | null | undefined): string {
   if (!iso) return '—'
@@ -115,8 +130,12 @@ export default function PerfEtlPane({
   const [probing, setProbing] = useState(false)
   const [downstream, setDownstream] = useState<PerfDownstreamInfo | null>(null)
   const [checkingDownstream, setCheckingDownstream] = useState(false)
+  const [auditHistory, setAuditHistory] = useState<PerfAuditHistory | null>(null)
+  const [auditLoading, setAuditLoading] = useState(false)
+  const [showHeaderAuditDrawer, setShowHeaderAuditDrawer] = useState(false)
   const [notice, setNotice] = useState<{ kind: 'ok' | 'err' | 'info'; text: string } | null>(null)
   const [startingMode, setStartingMode] = useState<'explain' | 'profile' | null>(null)
+  const [ownerModalOpen, setOwnerModalOpen] = useState(false)
   const [showInputsPanel, setShowInputsPanel] = useState(false)
   const inputsTouchedRef = useRef(false)
   const [prepareConcurrency, setPrepareConcurrency] = useState<number>(loadPrepareConcurrency)
@@ -131,6 +150,7 @@ export default function PerfEtlPane({
   const mountedRef = useRef(true)
   const loadSeqRef = useRef(0)
   const runSeqRef = useRef(0)
+  const auditSeqRef = useRef(0)
   const detailRef = useRef<PerfEtlDetail | null>(null)
   const activeRunIdRef = useRef<number | null>(activeRunId)
   const lastRefreshSeqRef = useRef(refreshSeq)
@@ -168,6 +188,36 @@ export default function PerfEtlPane({
     }
   }, [])
 
+  const loadAuditHistory = useCallback(
+    async (forceRefresh = false) => {
+      const seq = ++auditSeqRef.current
+      setAuditLoading(true)
+      try {
+        const res = await api.perfEtlAuditHistory(flowId, forceRefresh)
+        if (!mountedRef.current || seq !== auditSeqRef.current) return
+        setAuditHistory(res)
+      } catch (e) {
+        if (!mountedRef.current || seq !== auditSeqRef.current) return
+        setAuditHistory({
+          available: false,
+          flowId,
+          retentionDays: 60,
+          totalCount: 0,
+          latest: null,
+          records: [],
+          cached: false,
+          fetchedAt: null,
+          error: `查询最近修改记录失败：${errorText(e)}`,
+        })
+      } finally {
+        if (mountedRef.current && seq === auditSeqRef.current) {
+          setAuditLoading(false)
+        }
+      }
+    },
+    [flowId],
+  )
+
   const loadDetail = useCallback(
     async (opts: { refresh?: boolean; preferredRunId?: number | null; preserveRun?: boolean } = {}) => {
       const { refresh = false, preferredRunId = null, preserveRun = false } = opts
@@ -182,6 +232,10 @@ export default function PerfEtlPane({
         if (!mountedRef.current || seq !== loadSeqRef.current) return
         setDetail(d)
         if (d.downstream) setDownstream(d.downstream)
+        if (!preserveRun) {
+          // Non-blocking async lookup of recent ETL save/edit audit log (1h + utime cached)
+          void loadAuditHistory(refresh)
+        }
         if (!inputsTouchedRef.current) {
           setShowInputsPanel(d.runs.length === 0 && d.inputs.length > 0)
         }
@@ -215,7 +269,7 @@ export default function PerfEtlPane({
         }
       }
     },
-    [flowId, loadRunDetail],
+    [flowId, loadRunDetail, loadAuditHistory],
   )
 
   // Initial load on mount
@@ -479,6 +533,15 @@ export default function PerfEtlPane({
   const readyInputsCount = detail ? detail.inputs.length - missingInputsCount : 0
   const hasDoneRun = activeRun?.status === 'done'
   const dsInfo = downstream ?? detail?.downstream ?? null
+  const effOwner: PerfOwnerInfo | null = detail?.owner ?? activeRun?.owner ?? null
+
+  const handleOwnerCalibrated = (updated?: PerfOwnerInfo) => {
+    if (updated) {
+      setDetail((prev) => (prev ? { ...prev, owner: updated } : prev))
+      setActiveRun((prev) => (prev ? { ...prev, owner: updated } : prev))
+    }
+    onDataChanged()
+  }
 
   return (
     <div className="perf-main" hidden={hidden}>
@@ -533,21 +596,56 @@ export default function PerfEtlPane({
                       <span className="perf-dot-sep">·</span>
                       <span>
                         下游 ETL <b>{dsInfo.downstreamEtlCount}</b>
+                        {(dsInfo.downstreamWritebacks ?? 0) > 0 && (
+                          <span
+                            className="perf-wb-pill"
+                            style={{ marginLeft: 5 }}
+                            title={formatWritebackTooltip(
+                              dsInfo.downstreamWritebacks ?? 0,
+                              dsInfo.writebackTypes,
+                              dsInfo.writebackTasks,
+                            )}
+                          >
+                            回写 {dsInfo.downstreamWritebacks}
+                            {formatWritebackTypeSummary(dsInfo.writebackTypes)
+                              ? ` (${formatWritebackTypeSummary(dsInfo.writebackTypes)})`
+                              : ''}
+                          </span>
+                        )}
                         {dsInfo.cardVerified ? (
-                          <span style={{ marginLeft: 5, color: dsInfo.downstreamEtlCount === 0 && dsInfo.downstreamCards === 0 ? '#dc2626' : '#166534', fontWeight: 600 }}>
+                          <span
+                            style={{
+                              marginLeft: 5,
+                              color:
+                                dsInfo.downstreamEtlCount === 0 &&
+                                dsInfo.downstreamCards === 0 &&
+                                (dsInfo.downstreamWritebacks ?? 0) === 0
+                                  ? '#dc2626'
+                                  : '#166534',
+                              fontWeight: 600,
+                            }}
+                          >
                             · 卡片 {dsInfo.downstreamCards}{dsInfo.downstreamPages ? ` (${dsInfo.downstreamPages}页)` : ''}
                           </span>
                         ) : (
-                          <button
-                            type="button"
-                            className="perf-inline-btn"
-                            style={{ marginLeft: 5 }}
-                            disabled={checkingDownstream}
-                            onClick={() => void handleCheckDownstream(false)}
+                          <PerfHoverTip
+                            title="核验下游 BI 卡片消费"
+                            what="查询观远血缘（resource-atlas），确认当前 ETL 输出表是否被 BI 看板卡片直接引用。"
+                            when="下游 ETL 为 0 时点一下，确认它是直接供看板的表还是无消费僵尸表。"
+                            cost="只读查询，结果缓存 24 小时。"
+                            maxWidth={300}
                           >
-                            <Radar size={10} style={{ verticalAlign: -1, marginRight: 2 }} />
-                            {checkingDownstream ? '核验中…' : '查卡片消费'}
-                          </button>
+                            <button
+                              type="button"
+                              className="perf-inline-btn"
+                              style={{ marginLeft: 5 }}
+                              disabled={checkingDownstream}
+                              onClick={() => void handleCheckDownstream(false)}
+                            >
+                              <Radar size={10} style={{ verticalAlign: -1, marginRight: 2 }} />
+                              {checkingDownstream ? '核验中…' : '查卡片消费'}
+                            </button>
+                          </PerfHoverTip>
                         )}
                       </span>
                     </>
@@ -555,23 +653,144 @@ export default function PerfEtlPane({
                   <span className="perf-dot-sep">·</span>
                   <span>同步于 {fmtTime(detail.syncedAt)}</span>
                 </div>
+                {(effOwner || (!hasDoneRun && (auditLoading || auditHistory))) && (
+                  <div className="perf-etl-owner-bar">
+                    {effOwner && (
+                      <>
+                        <span className="perf-etl-owner-pill">
+                          <User size={12} className="muted" />
+                          <span>责任人：</span>
+                          <b>{effOwner.displayName}</b>
+                          {effOwner.guanName && effOwner.guanName !== effOwner.displayName && (
+                            <span className="muted">（{effOwner.guanName}）</span>
+                          )}
+                        </span>
+                        <span className="perf-etl-owner-pill">
+                          <Building2 size={12} className="muted" />
+                          {effOwner.depts.length > 0 ? (
+                            <span>{effOwner.depts.map((d) => d.deptPathName || d.deptName).join('；')}</span>
+                          ) : (
+                            <span className={'perf-pill ' + ownerStatusMeta(effOwner.matchStatus).cls}>
+                              {ownerStatusMeta(effOwner.matchStatus).label}
+                            </span>
+                          )}
+                        </span>
+                        {effOwner.title && <span className="perf-meta-tag">{effOwner.title}</span>}
+                        {effOwner.supervisorName && (
+                          <span className="small muted">主管：{effOwner.supervisorName}</span>
+                        )}
+                        {effOwner.manualOverride && <span className="perf-mini-tag">已校准</span>}
+                        <button
+                          type="button"
+                          className="perf-inline-btn"
+                          onClick={() => setOwnerModalOpen(true)}
+                          title="修改或消歧责任人与钉钉部门映射"
+                        >
+                          <Pencil size={10} style={{ verticalAlign: -1, marginRight: 2 }} />
+                          校准
+                        </button>
+                      </>
+                    )}
+                    {!hasDoneRun && (
+                      auditLoading && !auditHistory ? (
+                        <span className="perf-etl-owner-pill muted">
+                          <Loader2 size={11} className="spin" />
+                          查最近修改…
+                        </span>
+                      ) : auditHistory?.latest ? (
+                        <button
+                          type="button"
+                          className="perf-etl-owner-pill perf-audit-summary-pill clickable"
+                          onClick={() => setShowHeaderAuditDrawer((v) => !v)}
+                          title="点击展开/收起近 10 条观远审计修改记录"
+                        >
+                          <History size={11} className="muted" />
+                          <span>最近保存：</span>
+                          <b>{auditHistory.latest.displayName}</b>
+                          {auditHistory.latest.primaryLeafDept && (
+                            <span className="muted">({auditHistory.latest.primaryLeafDept})</span>
+                          )}
+                          <span className="muted">{fmtTimeShort(auditHistory.latest.eventTime)}</span>
+                          {showHeaderAuditDrawer ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                        </button>
+                      ) : auditHistory?.available ? (
+                        <span className="small muted">近{auditHistory.retentionDays}天无保存记录</span>
+                      ) : null
+                    )}
+                  </div>
+                )}
+                {!hasDoneRun && showHeaderAuditDrawer && auditHistory && auditHistory.records.length > 0 && (
+                  <div className="perf-sub-drawer" style={{ marginTop: 8 }}>
+                    <div className="perf-sub-drawer-head">
+                      <span>近 {auditHistory.retentionDays} 天审计修改记录（最近 {auditHistory.records.length} 条）</span>
+                      <button
+                        type="button"
+                        className="perf-inline-btn"
+                        disabled={auditLoading}
+                        onClick={() => void loadAuditHistory(true)}
+                      >
+                        <RefreshCw size={10} className={auditLoading ? 'spin' : ''} style={{ verticalAlign: -1, marginRight: 2 }} />
+                        强制刷新
+                      </button>
+                    </div>
+                    <table className="perf-table perf-audit-table">
+                      <thead>
+                        <tr>
+                          <th style={{ width: 155 }}>操作时间</th>
+                          <th style={{ width: 95 }}>动作</th>
+                          <th style={{ width: 140 }}>修改人</th>
+                          <th>所属部门</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {auditHistory.records.map((rec, idx) => (
+                          <tr key={`${rec.eventTime}-${rec.action}-${idx}`}>
+                            <td style={{ fontVariantNumeric: 'tabular-nums' }}>{fmtTimeFull(rec.eventTime)}</td>
+                            <td>
+                              <span
+                                className={
+                                  'perf-pill ' +
+                                  (rec.action === 'saveEtl' || rec.action === '保存ETL' ? 'sample' : 'muted')
+                                }
+                              >
+                                {rec.actionLabel}
+                              </span>
+                            </td>
+                            <td><b>{rec.displayName}</b></td>
+                            <td><span className="small">{rec.primaryDeptPath || '—'}</span></td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </div>
 
               <div className="perf-actions">
                 {detail.inputs.length > 0 && (
-                  <button
-                    type="button"
-                    className={'perf-inputs-pill' + (detail.allInputsReady ? ' ready' : ' missing') + (showInputsPanel ? ' on' : '')}
-                    onClick={handleToggleInputs}
-                    title={detail.allInputsReady ? '全部输入表已就绪，点击管理抽样与快照' : `缺少 ${missingInputsCount} 张输入表（不影响 EXPLAIN，实跑前需准备）`}
+                  <PerfHoverTip
+                    title="上游输入表本地就绪状态"
+                    what="展开或收起上游输入表准备面板，可查看每张表是否已在本地 Spark 准备好完整快照或隔离抽样。"
+                    when="准备运行「实跑深度剖析」前点此检查或补齐缺失表；只跑「极速体检」则不需要准备输入表。"
+                    status={
+                      detail.allInputsReady
+                        ? `全部 ${detail.inputs.length} 张输入表已就绪，可直接点击「实跑深度剖析」`
+                        : `已就绪 ${readyInputsCount}/${detail.inputs.length}，还缺 ${missingInputsCount} 张输入表`
+                    }
                   >
-                    <Database size={12} />
-                    <span>
-                      输入表 {readyInputsCount}/{detail.inputs.length}
-                      {!detail.allInputsReady ? ` · 缺 ${missingInputsCount}` : ''}
-                    </span>
-                    {showInputsPanel ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
-                  </button>
+                    <button
+                      type="button"
+                      className={'perf-inputs-pill' + (detail.allInputsReady ? ' ready' : ' missing') + (showInputsPanel ? ' on' : '')}
+                      onClick={handleToggleInputs}
+                    >
+                      <Database size={12} />
+                      <span>
+                        输入表 {readyInputsCount}/{detail.inputs.length}
+                        {!detail.allInputsReady ? ` · 缺 ${missingInputsCount}` : ''}
+                      </span>
+                      {showInputsPanel ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                    </button>
+                  </PerfHoverTip>
                 )}
                 {detail.runs.length > 0 && (
                   <select
@@ -597,35 +816,59 @@ export default function PerfEtlPane({
                     <Trash2 size={12} />
                   </button>
                 )}
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={detailLoading}
-                  title="从观远重新拉取最新 ETL 节点配置"
-                  onClick={() => void loadDetail({ refresh: true })}
+                <PerfHoverTip
+                  title="刷新 ETL 配置"
+                  what="向观远实时重新拉取该 ETL 的最新节点图、SQL 代码与上游表元数据，覆盖本地缓存。"
+                  when="线上刚刚改完这个 ETL 的 SQL 或增删了节点，准备复测优化效果前点击。"
+                  cost="只读拉取配置元数据，几秒完成，不拉取业务表数据。"
+                  status={detail.syncedAt ? `本地配置同步于 ${fmtTime(detail.syncedAt)}` : null}
                 >
-                  <RefreshCw size={12} className={detailLoading ? 'spin' : ''} />刷新配置
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={startingMode !== null || isRunActive}
-                  onClick={() => void handleStartAnalysis('explain')}
-                  title="0 数据同步，秒级输出 Spark 整链/逐节点执行计划与中文风险诊断"
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={detailLoading}
+                    onClick={() => void loadDetail({ refresh: true })}
+                  >
+                    <RefreshCw size={12} className={detailLoading ? 'spin' : ''} />刷新配置
+                  </button>
+                </PerfHoverTip>
+                <PerfHoverTip
+                  title="极速体检（Spark EXPLAIN）"
+                  what="无需同步任何业务数据，用本机 Spark 结合观远真实表行数生成整链/逐节点执行计划与中文风险诊断。"
+                  when="刚打开一个慢 ETL、想几秒钟先定位可疑节点和 SQL 写法隐患时首选。"
+                  cost="0 数据同步、秒级出报告；不产出真实每步耗时与实际数据倾斜比。"
                 >
-                  {startingMode === 'explain' ? <Loader2 size={12} className="spin" /> : <Zap size={12} />}
-                  极速体检
-                </button>
-                <button
-                  type="button"
-                  className="btn primary"
-                  disabled={startingMode !== null || isRunActive}
-                  onClick={() => void handleStartAnalysis('profile')}
-                  title="基于本地快照/抽样表真实运行，采集每步耗时占比、行数膨胀倍率与 Spark UI 指标"
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={startingMode !== null || isRunActive}
+                    onClick={() => void handleStartAnalysis('explain')}
+                  >
+                    {startingMode === 'explain' ? <Loader2 size={12} className="spin" /> : <Zap size={12} />}
+                    极速体检
+                  </button>
+                </PerfHoverTip>
+                <PerfHoverTip
+                  title="实跑深度剖析（本地 Spark 实跑）"
+                  what="基于本地已准备的快照/抽样表真实跑一遍 ETL（不落物理结果表），采集每步真实耗时占比、行数膨胀倍率、Shuffle 溢写与数据倾斜。"
+                  when="「极速体检」不足以判断瓶颈，需要看具体哪一步最慢、是否发生多对多膨胀或倾斜时使用。"
+                  cost="要求全部输入表在本地就绪；耗时取决于输入表规模，全程在本机 Spark 运行不影响观远线上。"
+                  status={
+                    detail.allInputsReady
+                      ? '输入表已全部就绪，可直接启动实跑'
+                      : `当前尚缺 ${missingInputsCount} 张输入表，点击将自动展开输入表准备区`
+                  }
                 >
-                  {startingMode === 'profile' ? <Loader2 size={12} className="spin" /> : <Play size={12} />}
-                  实跑深度剖析
-                </button>
+                  <button
+                    type="button"
+                    className="btn primary"
+                    disabled={startingMode !== null || isRunActive}
+                    onClick={() => void handleStartAnalysis('profile')}
+                  >
+                    {startingMode === 'profile' ? <Loader2 size={12} className="spin" /> : <Play size={12} />}
+                    实跑深度剖析
+                  </button>
+                </PerfHoverTip>
               </div>
             </div>
 
@@ -680,18 +923,29 @@ export default function PerfEtlPane({
                             ))}
                           </select>
                         </label>
-                        <button
-                          type="button"
-                          className="btn primary"
-                          disabled={anyInputPreparing}
-                          onClick={() => void handlePrepareAllMissing()}
-                          title="按所选并发度并行准备：中小表同步完整快照，超限大表自动抽样 5,000 行到隔离样本库"
+                        <PerfHoverTip
+                          title="一键准备全部缺失输入表"
+                          what="按左侧所选并发度并行把所有未就绪的上游输入表拉到本地 Spark，准备好后即可运行「实跑深度剖析」。"
+                          when="需要做本地实跑但输入表还没齐时点击，省去逐张表手动点同步。"
+                          cost="中小表拉取完整快照（写入常用表缓存）；超限大表自动抽样 5,000 行到隔离样本库，不污染常用表。"
+                          status={
+                            batchPrep
+                              ? `准备中（并发 ${batchPrep.concurrency}）：已完成 ${batchPrep.done}/${batchPrep.total}`
+                              : `本次将并行准备 ${missingInputsCount} 张缺失表（并发 ${prepareConcurrency}）`
+                          }
                         >
-                          {anyInputPreparing ? <Loader2 size={12} className="spin" /> : <Sparkles size={12} />}
-                          {batchPrep
-                            ? `准备中 ${batchPrep.done}/${batchPrep.total}…`
-                            : '一键准备全部缺失表'}
-                        </button>
+                          <button
+                            type="button"
+                            className="btn primary"
+                            disabled={anyInputPreparing}
+                            onClick={() => void handlePrepareAllMissing()}
+                          >
+                            {anyInputPreparing ? <Loader2 size={12} className="spin" /> : <Sparkles size={12} />}
+                            {batchPrep
+                              ? `准备中 ${batchPrep.done}/${batchPrep.total}…`
+                              : '一键准备全部缺失表'}
+                          </button>
+                        </PerfHoverTip>
                       </>
                     )}
                     <button type="button" className="btn" onClick={handleToggleInputs}>
@@ -824,11 +1078,16 @@ export default function PerfEtlPane({
             <PerfReportView
               key={activeRun.id}
               run={activeRun}
+              ownerOverride={effOwner}
+              auditHistory={auditHistory}
+              auditLoading={auditLoading}
               onlineOverride={onlineHistory}
               refreshingOnline={refreshingOnline}
               probing={probing}
               onRefreshOnline={() => void handleRefreshOnline()}
+              onRefreshAudit={() => void loadAuditHistory(true)}
               onRunProbes={handleRunProbes}
+              onEditOwner={effOwner ? () => setOwnerModalOpen(true) : undefined}
             />
           )}
 
@@ -849,6 +1108,15 @@ export default function PerfEtlPane({
           )}
         </>
       ) : null}
+
+      {ownerModalOpen && effOwner && (
+        <PerfOwnerEditModal
+          initialOwnerKey={effOwner.ownerKey}
+          seedOwner={effOwner}
+          onClose={() => setOwnerModalOpen(false)}
+          onSaved={handleOwnerCalibrated}
+        />
+      )}
     </div>
   )
 }

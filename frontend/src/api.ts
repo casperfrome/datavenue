@@ -456,6 +456,55 @@ export interface PerfPeakSummary {
   summaryText: string
 }
 
+export interface PerfWritebackTask {
+  drbId: string
+  name: string
+  dsId: string
+  writebackType: 'db' | 'feishu_spreadsheet' | 'feishu_bitable' | 'feishu' | 'other' | string
+  typeLabel: string
+  status: string
+  dirPath: string
+  utime: string | null
+}
+
+export interface PerfWritebackSyncStatus {
+  lastSyncedAt: string | null
+  taskCount: number
+  dirCount: number
+  typeCounts: Record<string, number>
+  stale: boolean
+  cached?: boolean
+  error: string | null
+}
+
+export interface PerfAuditRecord {
+  eventTime: string
+  action: string
+  actionLabel: string
+  userId: string
+  userName: string
+  clientSource: string
+  displayName: string
+  primaryDeptPath: string
+  primaryLeafDept: string
+  title: string
+  matchStatus: PerfOwnerMatchStatus
+  ownerKey: string
+}
+
+export interface PerfAuditHistory {
+  available: boolean
+  flowId: string
+  retentionDays: number
+  totalCount: number
+  latest: PerfAuditRecord | null
+  records: PerfAuditRecord[]
+  cached: boolean
+  fetchedAt: string | null
+  error: string | null
+  warning?: string | null
+}
+
 export interface PerfDownstreamInfo {
   flowId: string
   outputCount: number
@@ -464,6 +513,9 @@ export interface PerfDownstreamInfo {
   downstreamDatasets: number
   downstreamPages: number
   downstreamCards: number
+  downstreamWritebacks?: number
+  writebackTypes?: Record<string, number>
+  writebackTasks?: PerfWritebackTask[]
   cardVerified: boolean
   cached?: boolean
   fetchedAt: string | null
@@ -662,6 +714,90 @@ export interface PerfTopHotspot {
   diskBytesSpilled: number
 }
 
+export interface PerfOwnerDept {
+  deptId: number | null
+  deptName: string
+  deptPathName: string
+  topDept: string
+  leafDept: string
+}
+
+export interface PerfOwnerCandidate {
+  dingUserId: string
+  dingName: string
+  title: string
+  supervisorName?: string
+  depts: PerfOwnerDept[]
+}
+
+export type PerfOwnerMatchStatus =
+  | 'matched'
+  | 'normalized_matched'
+  | 'ambiguous'
+  | 'unmatched'
+  | 'manual'
+  | 'dws_unavailable'
+  | 'pending'
+
+export interface PerfOwnerInfo {
+  ownerKey: string
+  guanUid: string
+  guanName: string
+  displayName: string
+  normalizedName: string
+  matchStatus: PerfOwnerMatchStatus
+  dingUserId: string | null
+  title: string
+  supervisorName: string
+  depts: PerfOwnerDept[]
+  primaryDeptPath: string
+  primaryTopDept: string
+  primaryLeafDept: string
+  manualOverride: boolean
+  manualNote: string
+  candidates?: PerfOwnerCandidate[]
+}
+
+export interface PerfOwnerSyncStatus {
+  running: boolean
+  stage: 'idle' | 'guandata' | 'dingtalk' | 'done' | string
+  error: string | null
+  dwsAvailable: boolean | null
+  dwsError: string | null
+  startedAt: string | null
+  finishedAt: string | null
+  lastStatus: string | null
+  lastSyncedAt: string | null
+  stale: boolean
+  etlCount: number
+  ownerCount: number
+  matchedCount: number
+  manualCount: number
+  ambiguousCount: number
+  unmatchedCount: number
+  pendingCount: number
+}
+
+export interface PerfOwnerDirectoryItem extends PerfOwnerInfo {
+  etlCount: number
+  syncedAt: string | null
+  updatedAt: string | null
+}
+
+export interface PerfOwnerDirectoryResponse {
+  items: PerfOwnerDirectoryItem[]
+  counts: {
+    total: number
+    matched: number
+    manual: number
+    ambiguous: number
+    unmatched: number
+    pending: number
+  }
+  deptSuggestions: string[]
+  sync: PerfOwnerSyncStatus
+}
+
 export interface PerfUnifiedItem {
   objectId: string
   objectName: string
@@ -672,6 +808,7 @@ export interface PerfUnifiedItem {
   nodeCount: number
   syncStatus: string
   triggerType: string | null
+  owner?: PerfOwnerInfo | null
   hasOnline: boolean
   runCount: number
   runsPerDay: number
@@ -717,6 +854,9 @@ export interface PerfUnifiedItem {
   downstreamEtlCount: number
   downstreamCards: number | null
   downstreamPages: number | null
+  downstreamWritebacks?: number
+  writebackTypes?: Record<string, number>
+  writebackTasks?: PerfWritebackTask[]
   cardVerified: boolean
   downstreamFetchedAt: string | null
   governance: PerfGovernanceTag
@@ -748,8 +888,13 @@ export interface PerfUnifiedRankingsResponse {
     analyzed: number
     profiled: number
     failedOrUnstable: number
+    ownerAmbiguous?: number
+    ownerUnmatched?: number
+    withWriteback?: number
   }
   downstreamBatch?: PerfDownstreamBatchStatus
+  ownerSync?: PerfOwnerSyncStatus
+  writebackSync?: PerfWritebackSyncStatus
   items: PerfUnifiedItem[]
 }
 
@@ -764,6 +909,8 @@ export interface PerfOverview {
   quickAudit?: PerfQuickAuditStatus
   batchExplain?: PerfBatchExplainStatus
   downstreamBatch?: PerfDownstreamBatchStatus
+  ownerSync?: PerfOwnerSyncStatus
+  writebackSync?: PerfWritebackSyncStatus
   leaderboardCachedAt?: string | null
   analyzedFlowCount: number
   recentRuns: PerfRunSummary[]
@@ -788,6 +935,8 @@ export interface PerfEtlItem {
   syncError: string | null
   syncedAt: string | null
   savedSqlId: number | null
+  ownerName?: string | null
+  deptLabel?: string | null
   latestRun: {
     id: number
     mode: 'explain' | 'profile'
@@ -888,6 +1037,7 @@ export interface PerfEtlDetail {
   inputs: PerfInputReadiness[]
   allInputsReady: boolean
   downstream?: PerfDownstreamInfo
+  owner?: PerfOwnerInfo | null
   runs: PerfRunSummary[]
 }
 
@@ -1119,6 +1269,7 @@ export interface PerfSparkUiData {
 }
 
 export interface PerfRunDetail extends Omit<PerfRunSummary, 'onlineDurationSec'> {
+  owner?: PerfOwnerInfo | null
   onlineStats: PerfOnlineHistory
   inputSources: PerfInputReadiness[]
   steps: PerfStepResult[]
@@ -1233,10 +1384,22 @@ export interface DeepseekCredentials {
   updatedAt: string | null
   storage: string
 }
+export interface DingtalkCredentials {
+  installed: boolean
+  path: string | null
+  authenticated: boolean
+  tokenValid: boolean
+  userName: string | null
+  corpName: string | null
+  expiresAt: string | null
+  cliVersion: string | null
+  error: string | null
+}
 export interface Credentials {
   guan: AuthStatus & { path: string; statusError?: string | null }
   feishu: { configured: boolean; appId: string | null; secretMasked: string | null; source: string | null; skillPath: string }
   deepseek: DeepseekCredentials
+  dingtalk?: DingtalkCredentials
 }
 
 export interface DocFolder { id: number; parentId: number | null; name: string }
@@ -2250,6 +2413,7 @@ export const api = {
   testFeishu: () => call<{ ok: boolean; message: string }>('POST', '/credentials/feishu/test'),
   saveDeepseek: (apiKey: string) => call<DeepseekCredentials>('PUT', '/credentials/deepseek', { apiKey }),
   testDeepseek: () => call<{ ok: boolean; message: string }>('POST', '/credentials/deepseek/test'),
+  testDingtalk: () => call<{ ok: boolean; message: string }>('POST', '/credentials/dingtalk/test'),
   docFolders: () => call<DocFolder[]>('GET', '/doc-folders'),
   createDocFolder: (name: string, parentId: number | null) => call<DocFolder>('POST', '/doc-folders', { name, parentId }),
   patchDocFolder: (id: number, p: { name?: string; parentId?: number | null }) => call<DocFolder>('PATCH', `/doc-folders/${id}`, p),
@@ -2637,6 +2801,26 @@ export const api = {
   perfOverview: () => call<PerfOverview>('GET', '/perf/overview'),
   perfRankings: (days = 7, refresh = false) =>
     call<PerfUnifiedRankingsResponse>('GET', `/perf/rankings?days=${days}${refresh ? '&refresh=true' : ''}`),
+  perfOwnerSyncStatus: () => call<PerfOwnerSyncStatus>('GET', '/perf/owners/status'),
+  perfOwnerSyncStart: (b: { forceDingtalk?: boolean } = {}) =>
+    call<PerfOwnerSyncStatus>('POST', '/perf/owners/sync', b),
+  perfOwnersList: () => call<PerfOwnerDirectoryResponse>('GET', '/perf/owners'),
+  perfOwnersDingtalkSearch: (query: string) =>
+    call<{ items: PerfOwnerCandidate[]; error: string | null }>(
+      'GET',
+      '/perf/owners/dingtalk-search' + q({ q: query }),
+    ),
+  perfOwnerUpdate: (
+    ownerKey: string,
+    b: {
+      mode: 'dingtalk' | 'custom' | 'reset'
+      dingUserId?: string | null
+      displayName?: string | null
+      deptPath?: string | null
+      title?: string | null
+      manualNote?: string
+    },
+  ) => call<PerfOwnerInfo>('PUT', `/perf/owners/${encodeURIComponent(ownerKey)}`, b),
   perfTaskError: (taskId: string, params: { flowId?: string; status?: string; refresh?: boolean } = {}) =>
     call<PerfTaskErrorDetail>(
       'GET',
@@ -2651,6 +2835,12 @@ export const api = {
     call<PerfDownstreamInfo>(
       'GET',
       `/perf/etls/${encodeURIComponent(flowId)}/downstream${refresh ? '?refresh=true' : ''}`,
+    ),
+  perfWritebackSync: () => call<PerfWritebackSyncStatus>('POST', '/perf/writeback/sync'),
+  perfEtlAuditHistory: (flowId: string, refresh = false) =>
+    call<PerfAuditHistory>(
+      'GET',
+      `/perf/etls/${encodeURIComponent(flowId)}/audit-history${refresh ? '?refresh=true' : ''}`,
     ),
   perfDownstreamBatchStatus: () => call<PerfDownstreamBatchStatus>('GET', '/perf/downstream/batch'),
   perfDownstreamBatchStart: (b: { flowIds?: string[]; days?: number; limit?: number; forceRefresh?: boolean } = {}) =>

@@ -35,7 +35,7 @@ const METRIC_HELP_GLOSSARY: Record<string, MetricHelpEntry> = {
   },
   governance_roi: {
     title: '治理 ROI 四象限（先停僵尸，再降频，最后改 SQL）',
-    definition: '结合「算力/耗时」与「真实下游消费（本地下游 ETL 数 + resource-atlas 卡片数）」划分优先级。仅当下游 ETL=0 且已核验卡片=0 时才判定为无消费僵尸，避免误伤直接供看板的 APP 表。',
+    definition: '结合「算力/耗时」与「真实下游消费（本地下游 ETL 数 + resource-atlas 卡片数 + 数据回写任务数）」划分优先级。仅当下游 ETL=0、已核验卡片=0 且数据回写=0 时才判定为无消费僵尸，避免误伤直接供看板或回写 DB/飞书的业务表。',
     troubleshooting: '1) 无消费僵尸 → 灰度下线（先改手动观察）；2) 高频/高峰调度 → 降频错峰；3) 核心慢链路 → 进漏斗做 AST + 探针 + Spark 实跑深调；4) 低优平稳 → 延后。',
   },
   spill_shuffle: {

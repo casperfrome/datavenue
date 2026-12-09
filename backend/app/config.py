@@ -1,4 +1,5 @@
 import os
+import shutil
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -44,6 +45,7 @@ BASE_URL = _env("DATAVENUE_GUAN_BASE_URL", "https://guandata.example.com", _DOTE
 SPARK_UI_URL = _env("DATAVENUE_SPARK_UI_URL", "http://127.0.0.1:4040", _DOTENV).rstrip("/")
 CREDENTIALS = Path.home() / ".guandata-credentials.json"
 SPARK_LOCAL_BIN = Path.home() / ".local" / "bin" / "spark-local"
+DWS_BIN = _env("DATAVENUE_DWS_BIN", shutil.which("dws") or str(Path.home() / ".local" / "bin" / "dws"), _DOTENV)
 # Reuse the guandata-inspect skill's DingTalk QR login instead of reimplementing it.
 LOGIN_SCRIPT = Path.home() / ".claude/skills/guandata-inspect/scripts/read_dataset.py"
 

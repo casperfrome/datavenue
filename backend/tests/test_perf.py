@@ -1979,3 +1979,319 @@ def test_unified_rankings_task_error_cache_and_anti_false_positive_zombie_govern
     assert by_fid2["flow_app_card"]["latestErrorFingerprint"]["code"] == "NUM_ROWS_LIMIT"
     assert by_fid2["flow_zombie"]["governance"]["quadrant"] == "zombie_confirmed"
     assert by_fid2["flow_zombie"]["downstreamCards"] == 0
+
+
+def test_has_effective_pushed_filter_parser():
+    from backend.app.services.perf_compiler import _has_effective_pushed_filter
+
+    assert _has_effective_pushed_filter("") is False
+    assert _has_effective_pushed_filter("[]") is False
+    assert _has_effective_pushed_filter("[IsNotNull(id)]") is False
+    assert _has_effective_pushed_filter("[IsNotNull(id), IsNotNull(sku)]") is False
+    assert _has_effective_pushed_filter("[And(IsNotNull(a), IsNotNull(b))]") is False
+    assert _has_effective_pushed_filter("[Or(IsNotNull(a), IsNotNull(b))]") is False
+
+    assert _has_effective_pushed_filter("[IsNotNull(dt), GreaterThanOrEqual(dt,2026-01-01)]") is True
+    assert _has_effective_pushed_filter("[EqualTo(status,1)]") is True
+    assert _has_effective_pushed_filter("[In(channel,[TMALL,JD])]") is True
+    assert _has_effective_pushed_filter("[Or(EqualTo(a,1), EqualTo(b,2))]") is True
+    assert _has_effective_pushed_filter("[IsNull(deleted_at)]") is True
+
+
+def test_large_table_full_scan_explain_tiers_and_pushdown():
+    from backend.app.services.perf_ast import analyze_sql_ast, propagate_dag_volumes
+    from backend.app.services.perf_compiler import diagnose_etl_v2
+
+    def _run_diag(etl, ds_names, in_meta, spark_tables, chain_pfs, extra_outputs=None, step_ops=None):
+        summary = summarize_etl(etl, ds_names)
+        vols = propagate_dag_volumes(summary, in_meta)
+        steps = []
+        ast_map = {}
+        for n in summary["nodes"]:
+            st = {
+                **n,
+                "sparkTable": spark_tables.get(n.get("inputDsId") or "", "") if n["type"] == "INPUT_DATASET" else None,
+                "columnCount": vols[n["id"]]["columnCount"],
+                "sharePct": 50.0 if n["type"] != "INPUT_DATASET" else 0.0,
+                "plan": {"operatorCounts": (step_ops or {}).get(n["id"], {"Scan": 1})},
+                "extendedPlan": {},
+            }
+            steps.append(st)
+            if n["type"] == "SQL_SCRIPT" and n.get("sql"):
+                ast_map[n["id"]] = analyze_sql_ast(
+                    n["sql"],
+                    node_type="SQL_SCRIPT",
+                    column_count=vols[n["id"]]["columnCount"],
+                    volume_info=vols[n["id"]],
+                )
+        chain_plan = {"formatted": {"operatorCounts": {}, "pushedFilters": chain_pfs}}
+        if extra_outputs is not None:
+            chain_plan["outputs"] = extra_outputs
+        return diagnose_etl_v2(
+            mode="explain",
+            steps=steps,
+            chain_plan=chain_plan,
+            etl_summary=summary,
+            input_sources=list(in_meta.values()),
+            volumes=vols,
+            ast_by_step=ast_map,
+        )
+
+    # 1. 8M table simple single-table GROUP BY with empty PushedFilters -> info, attached to agg step
+    res_info = _run_diag(
+        {
+            "actions": [
+                {"id": "in1", "type": "INPUT_DATASET", "inputDsId": "ds_ord"},
+                {"id": "s1", "type": "SQL_SCRIPT", "name": "按天汇总", "sources": ["in1"], "sql": "SELECT dt, COUNT(1) AS cnt FROM input1 GROUP BY dt"},
+                {"id": "o1", "type": "OUTPUT_DATASET", "sources": ["s1"], "dataSource": {"dsId": "ds_o", "name": "out"}},
+            ]
+        },
+        {"ds_ord": "dwm_trade_order_details_info_df"},
+        {"ds_ord": {"datasetId": "ds_ord", "datasetName": "dwm_trade_order_details_info_df", "guanRowCount": 8_000_000, "colCount": 20}},
+        {"ds_ord": "`perf_explain_r1`.`__exp_r1_in1`"},
+        [{"table": "spark_catalog.perf_explain_r1.__exp_r1_in1", "pushedFilters": "[]"}],
+    )
+    fs_info = [d for d in res_info["diagnostics"] if d["code"] == "LARGE_TABLE_FULL_SCAN"]
+    assert len(fs_info) == 1
+    assert fs_info[0]["severity"] == "info"
+    assert fs_info[0]["stepId"] == "s1"
+    assert fs_info[0]["category"] == "shuffle"
+
+    # 2. 8M table entering JOIN with only [IsNotNull(id)] -> medium
+    res_med = _run_diag(
+        {
+            "actions": [
+                {"id": "in1", "type": "INPUT_DATASET", "inputDsId": "ds_ord"},
+                {"id": "in2", "type": "INPUT_DATASET", "inputDsId": "ds_dim"},
+                {"id": "s1", "type": "SQL_SCRIPT", "name": "关联维表", "sources": ["in1", "in2"], "sql": "SELECT a.id, b.name FROM input1 a INNER JOIN input2 b ON a.id = b.id"},
+                {"id": "o1", "type": "OUTPUT_DATASET", "sources": ["s1"], "dataSource": {"dsId": "ds_o", "name": "out"}},
+            ]
+        },
+        {"ds_ord": "dwm_orders", "ds_dim": "dim_shop"},
+        {
+            "ds_ord": {"datasetId": "ds_ord", "datasetName": "dwm_orders", "guanRowCount": 8_000_000, "colCount": 20},
+            "ds_dim": {"datasetId": "ds_dim", "datasetName": "dim_shop", "guanRowCount": 1_000, "colCount": 5},
+        },
+        {"ds_ord": "`perf_explain_r2`.`__exp_r2_in1`", "ds_dim": "`perf_explain_r2`.`__exp_r2_in2`"},
+        [
+            {"table": "spark_catalog.perf_explain_r2.__exp_r2_in1", "pushedFilters": "[IsNotNull(id)]"},
+            {"table": "spark_catalog.perf_explain_r2.__exp_r2_in2", "pushedFilters": "[]"},
+        ],
+    )
+    fs_med = [d for d in res_med["diagnostics"] if d["code"] == "LARGE_TABLE_FULL_SCAN"]
+    assert len(fs_med) == 1
+    assert fs_med[0]["severity"] == "medium"
+    assert fs_med[0]["stepId"] == "s1"
+    assert "IsNotNull(id)" in fs_med[0]["evidence"]
+
+    # 3. 80M + 50M multi-large-table join with empty PushedFilters -> high (merged on join step)
+    res_high = _run_diag(
+        {
+            "actions": [
+                {"id": "in1", "type": "INPUT_DATASET", "inputDsId": "ds_ord"},
+                {"id": "in2", "type": "INPUT_DATASET", "inputDsId": "ds_stk"},
+                {"id": "s1", "type": "SQL_SCRIPT", "name": "双大表关联", "sources": ["in1", "in2"], "sql": "SELECT a.id FROM input1 a LEFT JOIN input2 b ON a.id = b.id"},
+                {"id": "o1", "type": "OUTPUT_DATASET", "sources": ["s1"], "dataSource": {"dsId": "ds_o", "name": "out"}},
+            ]
+        },
+        {"ds_ord": "dwm_orders", "ds_stk": "dwd_stock"},
+        {
+            "ds_ord": {"datasetId": "ds_ord", "datasetName": "dwm_orders", "guanRowCount": 80_000_000, "colCount": 40},
+            "ds_stk": {"datasetId": "ds_stk", "datasetName": "dwd_stock", "guanRowCount": 50_000_000, "colCount": 30},
+        },
+        {"ds_ord": "`perf_explain_r3`.`__exp_r3_in1`", "ds_stk": "`perf_explain_r3`.`__exp_r3_in2`"},
+        [
+            {"table": "spark_catalog.perf_explain_r3.__exp_r3_in1", "pushedFilters": "[]"},
+            {"table": "spark_catalog.perf_explain_r3.__exp_r3_in2", "pushedFilters": "[IsNotNull(id)]"},
+        ],
+    )
+    fs_high = [d for d in res_high["diagnostics"] if d["code"] == "LARGE_TABLE_FULL_SCAN"]
+    assert len(fs_high) == 1
+    assert fs_high[0]["severity"] == "high"
+    assert fs_high[0]["stepId"] == "s1"
+    assert "dwm_orders" in fs_high[0]["title"] and "dwd_stock" in fs_high[0]["title"]
+
+    # 4. Function-wrapped WHERE failing pushdown -> BOTH FUNC_WRAPPED_FILTER and LARGE_TABLE_FULL_SCAN fire
+    res_func = _run_diag(
+        {
+            "actions": [
+                {"id": "in1", "type": "INPUT_DATASET", "inputDsId": "ds_ord"},
+                {"id": "s1", "type": "SQL_SCRIPT", "name": "函数筛选", "sources": ["in1"], "sql": "SELECT dt, COUNT(1) FROM input1 WHERE date_format(dt, 'yyyy-MM') = '2026-11' GROUP BY dt"},
+                {"id": "o1", "type": "OUTPUT_DATASET", "sources": ["s1"], "dataSource": {"dsId": "ds_o", "name": "out"}},
+            ]
+        },
+        {"ds_ord": "dwm_orders"},
+        {"ds_ord": {"datasetId": "ds_ord", "datasetName": "dwm_orders", "guanRowCount": 12_000_000, "colCount": 25}},
+        {"ds_ord": "`perf_explain_r4`.`__exp_r4_in1`"},
+        [{"table": "spark_catalog.perf_explain_r4.__exp_r4_in1", "pushedFilters": "[]"}],
+    )
+    codes_func = {d["code"] for d in res_func["diagnostics"]}
+    assert "FUNC_WRAPPED_FILTER" in codes_func
+    assert "LARGE_TABLE_FULL_SCAN" in codes_func
+    fs_func = next(d for d in res_func["diagnostics"] if d["code"] == "LARGE_TABLE_FULL_SCAN")
+    assert "未能下推" in fs_func["title"]
+
+    # 5. Effective Parquet pushdown filter -> NO LARGE_TABLE_FULL_SCAN
+    res_pushed = _run_diag(
+        {
+            "actions": [
+                {"id": "in1", "type": "INPUT_DATASET", "inputDsId": "ds_ord"},
+                {"id": "s1", "type": "SQL_SCRIPT", "name": "日期过滤", "sources": ["in1"], "sql": "SELECT id FROM input1 WHERE dt >= '2026-01-01'"},
+                {"id": "o1", "type": "OUTPUT_DATASET", "sources": ["s1"], "dataSource": {"dsId": "ds_o", "name": "out"}},
+            ]
+        },
+        {"ds_ord": "dwm_orders"},
+        {"ds_ord": {"datasetId": "ds_ord", "datasetName": "dwm_orders", "guanRowCount": 80_000_000, "colCount": 40}},
+        {"ds_ord": "`perf_explain_r5`.`__exp_r5_in1`"},
+        [{"table": "spark_catalog.perf_explain_r5.__exp_r5_in1", "pushedFilters": "[IsNotNull(dt), GreaterThanOrEqual(dt,2026-01-01)]"}],
+    )
+    assert all(d["code"] != "LARGE_TABLE_FULL_SCAN" for d in res_pushed["diagnostics"])
+
+    # 6. Below 5M threshold (2M rows) -> NO LARGE_TABLE_FULL_SCAN
+    res_small = _run_diag(
+        {
+            "actions": [
+                {"id": "in1", "type": "INPUT_DATASET", "inputDsId": "ds_mid"},
+                {"id": "s1", "type": "SQL_SCRIPT", "name": "中表扫", "sources": ["in1"], "sql": "SELECT id FROM input1"},
+                {"id": "o1", "type": "OUTPUT_DATASET", "sources": ["s1"], "dataSource": {"dsId": "ds_o", "name": "out"}},
+            ]
+        },
+        {"ds_mid": "dwd_mid"},
+        {"ds_mid": {"datasetId": "ds_mid", "datasetName": "dwd_mid", "guanRowCount": 2_000_000, "colCount": 20}},
+        {"ds_mid": "`perf_explain_r6`.`__exp_r6_in1`"},
+        [{"table": "spark_catalog.perf_explain_r6.__exp_r6_in1", "pushedFilters": "[]"}],
+    )
+    assert all(d["code"] != "LARGE_TABLE_FULL_SCAN" for d in res_small["diagnostics"])
+
+    # 7. Multi-output ETL: large table only scanned in secondary output without pushdown -> detected
+    res_multi = _run_diag(
+        {
+            "actions": [
+                {"id": "in1", "type": "INPUT_DATASET", "inputDsId": "ds_small"},
+                {"id": "in2", "type": "INPUT_DATASET", "inputDsId": "ds_big2"},
+                {"id": "s1", "type": "SQL_SCRIPT", "name": "主输出", "sources": ["in1"], "sql": "SELECT id FROM input1"},
+                {"id": "s2", "type": "SQL_SCRIPT", "name": "副输出大表", "sources": ["in2"], "sql": "SELECT id FROM input1"},
+                {"id": "o1", "type": "OUTPUT_DATASET", "sources": ["s1"], "dataSource": {"dsId": "ds_o1", "name": "out1"}},
+                {"id": "o2", "type": "OUTPUT_DATASET", "sources": ["s2"], "dataSource": {"dsId": "ds_o2", "name": "out2"}},
+            ]
+        },
+        {"ds_small": "dim_a", "ds_big2": "dwm_big_secondary"},
+        {
+            "ds_small": {"datasetId": "ds_small", "datasetName": "dim_a", "guanRowCount": 5_000, "colCount": 5},
+            "ds_big2": {"datasetId": "ds_big2", "datasetName": "dwm_big_secondary", "guanRowCount": 12_000_000, "colCount": 20},
+        },
+        {"ds_small": "`perf_explain_r7`.`__exp_r7_in1`", "ds_big2": "`perf_explain_r7`.`__exp_r7_in2`"},
+        [{"table": "spark_catalog.perf_explain_r7.__exp_r7_in1", "pushedFilters": "[]"}],
+        extra_outputs=[
+            {"name": "out1", "pushedFilters": [{"table": "spark_catalog.perf_explain_r7.__exp_r7_in1", "pushedFilters": "[]"}]},
+            {"name": "out2", "pushedFilters": [{"table": "spark_catalog.perf_explain_r7.__exp_r7_in2", "pushedFilters": "[]"}]},
+        ],
+    )
+    fs_multi = [d for d in res_multi["diagnostics"] if d["code"] == "LARGE_TABLE_FULL_SCAN"]
+    assert len(fs_multi) == 1
+    assert fs_multi[0]["stepId"] == "s2"
+
+
+def test_large_table_full_scan_quick_audit_ast_dag():
+    from backend.app.services.perf_batch import quick_audit_single_etl
+
+    ds_names = {"ds_ord": "dwm_trade_order_details_info_df", "ds_stk": "dwd_stock"}
+    ds_meta_8m = {
+        "ds_ord": {"datasetName": "dwm_trade_order_details_info_df", "guanRowCount": 8_000_000, "colCount": 20},
+    }
+    ds_meta_50m = {
+        "ds_ord": {"datasetName": "dwm_trade_order_details_info_df", "guanRowCount": 50_000_000, "colCount": 60},
+        "ds_stk": {"datasetName": "dwd_stock", "guanRowCount": 40_000_000, "colCount": 30},
+    }
+
+    # 1. Quick mode: 8M simple aggregation without WHERE -> info
+    q1 = quick_audit_single_etl(
+        {
+            "actions": [
+                {"id": "in1", "type": "INPUT_DATASET", "inputDsId": "ds_ord"},
+                {"id": "s1", "type": "SQL_SCRIPT", "name": "汇总", "sources": ["in1"], "sql": "SELECT dt, COUNT(1) FROM input1 GROUP BY dt"},
+                {"id": "o1", "type": "OUTPUT_DATASET", "sources": ["s1"], "dataSource": {"dsId": "o", "name": "out"}},
+            ]
+        },
+        flow_id="f1",
+        flow_name="f1",
+        dir_path="/app",
+        ds_names=ds_names,
+        ds_meta=ds_meta_8m,
+    )
+    fs1 = [d for d in q1["diagnostics"] if d["code"] == "LARGE_TABLE_FULL_SCAN"]
+    assert len(fs1) == 1 and fs1[0]["severity"] == "info" and fs1[0]["stepId"] == "s1"
+
+    # 2. Quick mode: function-wrapped WHERE -> still flags LARGE_TABLE_FULL_SCAN + FUNC_WRAPPED_FILTER
+    q2 = quick_audit_single_etl(
+        {
+            "actions": [
+                {"id": "in1", "type": "INPUT_DATASET", "inputDsId": "ds_ord"},
+                {"id": "s1", "type": "SQL_SCRIPT", "name": "套函数过滤", "sources": ["in1"], "sql": "SELECT id FROM input1 WHERE substr(dt, 1, 7) = '2026-11'"},
+                {"id": "o1", "type": "OUTPUT_DATASET", "sources": ["s1"], "dataSource": {"dsId": "o", "name": "out"}},
+            ]
+        },
+        flow_id="f2",
+        flow_name="f2",
+        dir_path="/app",
+        ds_names=ds_names,
+        ds_meta=ds_meta_8m,
+    )
+    codes2 = {d["code"] for d in q2["diagnostics"]}
+    assert "LARGE_TABLE_FULL_SCAN" in codes2
+    assert "FUNC_WRAPPED_FILTER" in codes2
+
+    # 3. Quick mode: pushable WHERE dt >= '2026-01-01' -> NOT flagged
+    q3 = quick_audit_single_etl(
+        {
+            "actions": [
+                {"id": "in1", "type": "INPUT_DATASET", "inputDsId": "ds_ord"},
+                {"id": "s1", "type": "SQL_SCRIPT", "name": "按日期裁剪", "sources": ["in1"], "sql": "SELECT id, dt FROM input1 WHERE dt >= '2026-01-01'"},
+                {"id": "o1", "type": "OUTPUT_DATASET", "sources": ["s1"], "dataSource": {"dsId": "o", "name": "out"}},
+            ]
+        },
+        flow_id="f3",
+        flow_name="f3",
+        dir_path="/app",
+        ds_names=ds_names,
+        ds_meta=ds_meta_50m,
+    )
+    assert all(d["code"] != "LARGE_TABLE_FULL_SCAN" for d in q3["diagnostics"])
+
+    # 4. Quick mode: SELECT_COLUMNS passthrough followed by FILTER_ROWS -> NOT flagged
+    q4 = quick_audit_single_etl(
+        {
+            "actions": [
+                {"id": "in1", "type": "INPUT_DATASET", "inputDsId": "ds_ord"},
+                {"id": "sel1", "type": "SELECT_COLUMNS", "name": "列裁剪", "sources": ["in1"]},
+                {"id": "flt1", "type": "FILTER_ROWS", "name": "日期筛选", "sources": ["sel1"], "filter": {"conditions": []}},
+                {"id": "o1", "type": "OUTPUT_DATASET", "sources": ["flt1"], "dataSource": {"dsId": "o", "name": "out"}},
+            ]
+        },
+        flow_id="f4",
+        flow_name="f4",
+        dir_path="/app",
+        ds_names=ds_names,
+        ds_meta=ds_meta_50m,
+    )
+    assert all(d["code"] != "LARGE_TABLE_FULL_SCAN" for d in q4["diagnostics"])
+
+    # 5. Quick mode: 50M + 40M multi-large-table join without WHERE -> high
+    q5 = quick_audit_single_etl(
+        {
+            "actions": [
+                {"id": "in1", "type": "INPUT_DATASET", "inputDsId": "ds_ord"},
+                {"id": "in2", "type": "INPUT_DATASET", "inputDsId": "ds_stk"},
+                {"id": "s1", "type": "SQL_SCRIPT", "name": "双巨表关联", "sources": ["in1", "in2"], "sql": "SELECT a.id FROM input1 a LEFT JOIN input2 b ON a.id = b.id"},
+                {"id": "o1", "type": "OUTPUT_DATASET", "sources": ["s1"], "dataSource": {"dsId": "o", "name": "out"}},
+            ]
+        },
+        flow_id="f5",
+        flow_name="f5",
+        dir_path="/app",
+        ds_names=ds_names,
+        ds_meta=ds_meta_50m,
+    )
+    fs5 = [d for d in q5["diagnostics"] if d["code"] == "LARGE_TABLE_FULL_SCAN"]
+    assert len(fs5) == 1 and fs5[0]["severity"] == "high" and fs5[0]["stepId"] == "s1"
+

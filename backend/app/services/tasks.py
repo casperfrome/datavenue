@@ -557,6 +557,52 @@ def collect_tasks(state: Any) -> dict[str, list[dict[str, Any]]]:
                     "page": "performance",
                 })
 
+        osj = getattr(perf, "owner_sync_job", None)
+        if osj is not None:
+            st = osj.status()
+            osj_id = f"perf_owner_sync:{osj.started_at or 'current'}"
+            if osj.running:
+                stage_txt = "拉取观远责任人…" if osj.stage == "guandata" else "解析钉钉部门…"
+                active.append({
+                    "id": osj_id,
+                    "kind": "perf_owner_sync",
+                    "label": "性能分析 · 同步责任人与钉钉部门",
+                    "method": "POST",
+                    "path": "/api/perf/owners/sync",
+                    "status": "pending",
+                    "startedAt": osj.started_at,
+                    "endedAt": None,
+                    "elapsedMs": _elapsed_ms(osj.started_at, None, now_dt),
+                    "progressText": stage_txt,
+                    "done": None,
+                    "total": None,
+                    "error": None,
+                    "page": "performance",
+                })
+            elif osj.last_status and _within_recent(osj.finished_at, now_dt):
+                is_err = osj.last_status != "ok"
+                done_txt = (
+                    f"{st['etlCount']} 个 ETL · {st['matchedCount'] + st['manualCount']}/{st['ownerCount']} 人已匹配"
+                    if not is_err
+                    else None
+                )
+                recent.append({
+                    "id": osj_id,
+                    "kind": "perf_owner_sync",
+                    "label": "性能分析 · 同步责任人与钉钉部门",
+                    "method": "POST",
+                    "path": "/api/perf/owners/sync",
+                    "status": "error" if is_err else "ok",
+                    "startedAt": osj.started_at,
+                    "endedAt": osj.finished_at,
+                    "elapsedMs": _elapsed_ms(osj.started_at, osj.finished_at, now_dt),
+                    "progressText": done_txt,
+                    "done": st["matchedCount"] + st["manualCount"],
+                    "total": st["ownerCount"],
+                    "error": (osj.error or "同步责任人失败") if is_err else None,
+                    "page": "performance",
+                })
+
     if db is not None:
         try:
             running_perf = db.all("SELECT * FROM perf_runs WHERE status = 'running' ORDER BY id DESC")

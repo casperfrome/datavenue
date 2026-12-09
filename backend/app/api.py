@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import config, deepseek, lark
+from . import config, deepseek, dingtalk, lark
 from .db import now
 from .guan.client import GuanError
 from .services.ai import AiError, get_supported_models_meta
@@ -390,7 +390,14 @@ async def credentials(request: Request):
     return {"guan": {**guan, "path": str(svc(request).client.credentials)},
             "feishu": {"configured": bool(cred["appId"]), "appId": cred["appId"], "secretMasked": lark.mask(cred["secret"]),
                        "source": cred["source"], "skillPath": str(config.LARK_SCRIPTS.parent)},
-            "deepseek": deepseek.get_credentials(svc(request).db)}
+            "deepseek": deepseek.get_credentials(svc(request).db),
+            "dingtalk": await dingtalk.auth_status()}
+
+
+@router.post("/credentials/dingtalk/test")
+async def test_dingtalk(request: Request):
+    ok, message = await dingtalk.test_connection()
+    return {"ok": ok, "message": message}
 
 
 @router.put("/credentials/deepseek")
@@ -1640,6 +1647,19 @@ class PerfDownstreamBatchIn(BaseModel):
     forceRefresh: bool = False
 
 
+class PerfOwnerSyncIn(BaseModel):
+    forceDingtalk: bool = True
+
+
+class PerfOwnerUpdateIn(BaseModel):
+    mode: Literal["dingtalk", "custom", "reset"]
+    dingUserId: str | None = None
+    displayName: str | None = None
+    deptPath: str | None = None
+    title: str | None = None
+    manualNote: str = ""
+
+
 @router.get("/perf/overview")
 async def perf_overview(request: Request):
     return await svc(request).perf.overview()
@@ -1648,6 +1668,43 @@ async def perf_overview(request: Request):
 @router.get("/perf/rankings")
 async def perf_rankings(request: Request, days: int = 7, refresh: bool = False):
     return await svc(request).perf.get_unified_rankings(days=days, refresh=refresh)
+
+
+@router.get("/perf/owners/status")
+def perf_owners_status(request: Request):
+    return svc(request).perf.owner_sync_job.status()
+
+
+@router.post("/perf/owners/sync")
+async def perf_owners_sync(request: Request, body: PerfOwnerSyncIn = PerfOwnerSyncIn()):
+    return svc(request).perf.owner_sync_job.start(force_dingtalk=body.forceDingtalk)
+
+
+@router.get("/perf/owners")
+def perf_owners_list(request: Request):
+    return svc(request).perf.list_owners()
+
+
+@router.get("/perf/owners/dingtalk-search")
+async def perf_owners_dingtalk_search(request: Request, q: str = ""):
+    try:
+        items = await svc(request).perf.search_dingtalk_owners(q)
+        return {"items": items, "error": None}
+    except dingtalk.DingtalkError as e:
+        return {"items": [], "error": e.message}
+
+
+@router.put("/perf/owners/{owner_key:path}")
+async def perf_owner_update(request: Request, owner_key: str, body: PerfOwnerUpdateIn):
+    return await svc(request).perf.update_owner(
+        owner_key,
+        mode=body.mode,
+        ding_user_id=body.dingUserId,
+        display_name=body.displayName,
+        dept_path=body.deptPath,
+        title=body.title,
+        manual_note=body.manualNote,
+    )
 
 
 @router.get("/perf/tasks/{task_id}/error")
@@ -1669,6 +1726,16 @@ async def perf_task_error(
 @router.get("/perf/etls/{flow_id}/downstream")
 async def perf_etl_downstream(request: Request, flow_id: str, refresh: bool = False):
     return await svc(request).perf.get_etl_downstream(flow_id, refresh=refresh)
+
+
+@router.post("/perf/writeback/sync")
+async def perf_writeback_sync(request: Request):
+    return await svc(request).perf.sync_writeback(force=True)
+
+
+@router.get("/perf/etls/{flow_id}/audit-history")
+async def perf_etl_audit_history(request: Request, flow_id: str, refresh: bool = False):
+    return await svc(request).perf.get_etl_audit_history(flow_id, refresh=refresh)
 
 
 @router.get("/perf/downstream/batch")

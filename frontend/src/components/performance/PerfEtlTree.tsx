@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import type { PerfEtlItem, PerfSyncStatus } from '../../api'
+import PerfHoverTip from './PerfHoverTip'
 
 export type PerfFilter = 'all' | 'synced' | 'analyzed' | 'high_risk'
 
@@ -188,15 +189,26 @@ export default function PerfEtlTree({
             <Workflow size={14} />观远 ETL 目录
           </span>
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-            <button
-              type="button"
-              className={'btn' + (sync?.running ? '' : ' primary')}
-              onClick={onOpenSyncModal}
-              title="预同步观远 ETL 节点图与输入表字段元数据到本地，便于快速体检"
+            <PerfHoverTip
+              title="预同步 ETL（拉取节点图与 SQL）"
+              what="把观远 ETL 的节点结构、SQL 代码和上游表字段增量拉到本地数据库；只拉配置元数据，不拉真实业务数据。"
+              when="首次使用、准备做「静态快评」，或线上新增/改动了 ETL 需要更新本地代码时点击。"
+              cost="弹窗选目录后后台执行，默认自动跳过已同步项，仅读观远不影响线上任务。"
+              status={
+                sync?.running
+                  ? `后台预同步进行中：${sync.done}/${sync.total}`
+                  : `当前已同步 ${counts.synced}/${counts.total} 个 ETL`
+              }
             >
-              {sync?.running ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
-              {sync?.running ? `同步中 ${sync.done}/${sync.total}` : '预同步 ETL'}
-            </button>
+              <button
+                type="button"
+                className={'btn' + (sync?.running ? '' : ' primary')}
+                onClick={onOpenSyncModal}
+              >
+                {sync?.running ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
+                {sync?.running ? `同步中 ${sync.done}/${sync.total}` : '预同步 ETL'}
+              </button>
+            </PerfHoverTip>
             {onCollapse && (
               <button
                 type="button"

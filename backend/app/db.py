@@ -650,6 +650,62 @@ CREATE TABLE IF NOT EXISTS perf_downstream_cache (
     source TEXT NOT NULL DEFAULT 'atlas',
     fetched_at TEXT NOT NULL
 );
+-- 性能分析: 观远 ETL 任务责任人映射缓存（来自 global-search / ETL 详情）
+CREATE TABLE IF NOT EXISTS perf_etl_owners (
+    flow_id TEXT PRIMARY KEY,
+    guan_uid TEXT NOT NULL DEFAULT '',
+    guan_name TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'global_search',
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_perf_etl_owners_uid ON perf_etl_owners(guan_uid);
+CREATE INDEX IF NOT EXISTS idx_perf_etl_owners_name ON perf_etl_owners(guan_name);
+-- 性能分析: 唯一责任人钉钉部门解析缓存与手工校准表（24h TTL，手工覆写跨同步保留）
+CREATE TABLE IF NOT EXISTS perf_owner_directory (
+    owner_key TEXT PRIMARY KEY,
+    guan_uid TEXT NOT NULL DEFAULT '',
+    guan_name TEXT NOT NULL DEFAULT '',
+    normalized_name TEXT NOT NULL DEFAULT '',
+    match_status TEXT NOT NULL DEFAULT 'pending',
+    ding_user_id TEXT,
+    ding_name TEXT,
+    title TEXT NOT NULL DEFAULT '',
+    supervisor_name TEXT NOT NULL DEFAULT '',
+    depts_json TEXT NOT NULL DEFAULT '[]',
+    candidates_json TEXT NOT NULL DEFAULT '[]',
+    manual_override INTEGER NOT NULL DEFAULT 0,
+    manual_display_name TEXT,
+    manual_dept_path TEXT,
+    manual_title TEXT,
+    manual_note TEXT NOT NULL DEFAULT '',
+    synced_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_perf_owner_dir_name ON perf_owner_directory(guan_name);
+-- 性能分析: 观远数据回写任务目录全量缓存（24h TTL，防僵尸误判）
+CREATE TABLE IF NOT EXISTS perf_writeback_tasks (
+    drb_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    ds_id TEXT NOT NULL DEFAULT '',
+    writeback_type TEXT NOT NULL DEFAULT '',
+    raw_type TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    dir_path TEXT NOT NULL DEFAULT '',
+    owner_uid TEXT NOT NULL DEFAULT '',
+    utime TEXT,
+    synced_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_perf_wb_ds ON perf_writeback_tasks(ds_id);
+-- 性能分析: 单 ETL 观远审计修改记录按需缓存（1h TTL + 随 ETL utime 失效）
+CREATE TABLE IF NOT EXISTS perf_etl_audit_cache (
+    flow_id TEXT PRIMARY KEY,
+    etl_utime TEXT NOT NULL DEFAULT '',
+    retention_days INTEGER NOT NULL DEFAULT 60,
+    total_count INTEGER NOT NULL DEFAULT 0,
+    latest_json TEXT NOT NULL DEFAULT 'null',
+    records_json TEXT NOT NULL DEFAULT '[]',
+    fetched_at TEXT NOT NULL
+);
 """
 
 

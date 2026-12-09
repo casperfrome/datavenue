@@ -11,6 +11,7 @@
 - **观远凭证**：`~/.guandata-credentials.json`（过期时可在页面内触发 `guandata-inspect` 钉钉扫码登录）。
 - **本机 Spark（可选，用于数据监控本地快照、常用表本地同步与性能分析）**：`~/.local/bin/spark-local`，性能分析采集默认读取本机 Spark UI `http://127.0.0.1:4040`。
 - **飞书 / DeepSeek 凭证（可选）**：用于「文档」飞书导入重同步与「数据监控」AI 正则/AI 看板生成，可在「凭证管理」页面查看或配置。
+- **本机钉钉 CLI `dws`（可选）**：用于「性能分析」自动解析观远 ETL 责任人所在钉钉部门与岗位（可通过 `.env` 中 `DATAVENUE_DWS_BIN` 指定路径，默认从 `PATH` 或 `~/.local/bin/dws` 发现）；未安装或未登录时自动降级为仅展示观远责任人。
 
 ### 安装与启动
 
@@ -37,10 +38,10 @@ python3 -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8765
 | 指标管理 | `/metrics` | 前端示例数据（服装 MD 场景，SQL 改写存 `localStorage`） | `frontend/src/components/metrics/MetricsPage.tsx` |
 | Ontology | `/ontology` | 前端示例数据（知识图谱/主数据/模拟接口，内存态） | `frontend/src/components/ontology/OntologyPage.tsx` |
 | 文档 | `/docs` | 真实后端（SQLite + 飞书文档导入重同步） | `frontend/src/components/docs/DocsPage.tsx` |
-| 凭证管理 | `/credentials` | 真实后端（观远/飞书/DeepSeek 凭证状态与连通性测试） | `frontend/src/components/credentials/CredentialsPage.tsx` |
+| 凭证管理 | `/credentials` | 真实后端（观远/飞书/DeepSeek/钉钉 `dws` 状态与连通性测试） | `frontend/src/components/credentials/CredentialsPage.tsx` |
 | 数据监控 | `/monitor` | 真实后端（SQLite + 本机 Spark / 观远双通道 + 定时调度 + AI 看板） | `frontend/src/components/monitor/MonitorPage.tsx` |
 | 常用表管理 | `/common-tables` | 真实后端（观远数据集本地 Spark 快照与定时/补更同步） | `frontend/src/components/commonTables/CommonTablesPage.tsx` |
-| 性能分析 | `/performance` | 真实后端（统一主榜 + 24h 高峰 + 报错指纹库 + 防误判治理四象限 + 单页三层漏斗 + 探针与 Spark UI 实跑） | `frontend/src/components/performance/PerformancePage.tsx` |
+| 性能分析 | `/performance` | 真实后端（统一主榜含责任人/钉钉部门筛选 + 24h 高峰 + 报错指纹库 + 防误判治理四象限 + 单页三层漏斗 + 探针与 Spark UI 实跑） | `frontend/src/components/performance/PerformancePage.tsx` |
 
 > 独立详情路由：单条监控规则看板 `/monitor/rules/:ruleId`、监控组 AI 原生 HTML 看板 `/monitor/groups/:groupId/ai-dashboards/:dashboardId`（或 `new`）。
 
@@ -78,9 +79,9 @@ python3 -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8765
 
 ### 5. 凭证管理（`/credentials`）
 
-- 集中查看与测试观远登录态（触发钉钉扫码登录）、飞书应用凭证（读取本机环境变量 / shell 配置）与 DeepSeek API Key（存于本地 SQLite）。
+- 集中查看与测试观远登录态（触发钉钉扫码登录）、飞书应用凭证（读取本机环境变量 / shell 配置）、DeepSeek API Key（存于本地 SQLite）与本机钉钉通讯录 CLI（`dws` 只读登录态检测与连通性测试）。
 - **前端**：`frontend/src/components/credentials/CredentialsPage.tsx`
-- **后端**：`backend/app/guan/auth.py`、`backend/app/guan/client.py`、`backend/app/lark.py`、`backend/app/deepseek.py`
+- **后端**：`backend/app/guan/auth.py`、`backend/app/guan/client.py`、`backend/app/lark.py`、`backend/app/deepseek.py`、`backend/app/dingtalk.py`
 
 ### 6. 数据监控（`/monitor`）
 
@@ -100,10 +101,10 @@ python3 -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8765
 ### 8. 性能分析（`/performance`）
 
 - 面向观远 ETL 的全链路性能诊断与治理工作台，采用「**统一主榜 → 单页三层漏斗 → 折叠原始抽屉**」信息架构：
-  - **统一性能主榜（Level 1）**：单表融合观远线上运行实况（`P50 / P90 / Max`、波动率、周期总 CPU 核时、高频/级联风暴归因与迷你趋势图）、目录纯本地 AST 静态快评与本地 EXPLAIN/实跑结果；顶部配备折叠式全平台 24h 排队与算力分布条及一行紧凑状态条，左侧 ETL 目录树默认折叠为窄边栏；结合本地 `etl_inputs` 与按需/Top-30 后台 `resource-atlas` 卡片核验划分防误判「治理 ROI 四象限」（仅 `下游 ETL=0 且已核验卡片=0` 才标无消费僵尸）；支持行内展开近 10 次运行明细、按 `taskId` 永久缓存观远 Job-Engine 报错指纹库，以及勾选批量执行 Spark `EXPLAIN` 或核验下游卡片消费。
-  - **单页三层漏斗（Level 2 & Level 3）**：顶部一句话结论与线上报错指纹/调度/Diff 摘要卡（已有报告时输入表准备区默认折叠为顶部胶囊，支持 1–5 并发一键准备缺失表）→ 中部「步骤耗时/代价瀑布条」（高亮覆盖 80% 耗时的热点步骤并叠加单步 Diff 涨跌）→ 底部「选中片段证据面板」（白话指标翻译、AST 行号 SQL 高亮含大表 `collect_set/list` 与多输出/宽表红线、同步骤合并的观远只读轻探针及内联口径释义提示）；整链物理计划与本机 Spark UI（`127.0.0.1:4040`）原始 Stages/Executions 收拢在底部折叠抽屉。
-- **前端**：`frontend/src/components/performance/PerformancePage.tsx`、`PerfUnifiedBoard.tsx`、`PerfHourlyBanner.tsx`、`PerfSparkline.tsx`、`PerfMetricHelp.tsx`、`PerfEtlTree.tsx`、`PerfEtlPane.tsx`、`PerfReportView.tsx`、`PerfSummaryHeader.tsx`、`PerfWaterfall.tsx`、`PerfStepEvidence.tsx`、`PerfRawDrawer.tsx`、`PerfPlanTree.tsx`、`PerfSqlSnippet.tsx`、`perfFormat.ts`、`performance.css`
-- **后端**：`backend/app/services/perf.py`、`backend/app/services/perf_ast.py`、`backend/app/services/perf_compiler.py`、`backend/app/services/perf_online.py`、`backend/app/services/perf_batch.py`、`backend/app/services/spark_ui.py`
+  - **统一性能主榜（Level 1）**：单表融合观远线上运行实况（`P50 / P90 / Max`、波动率、周期总 CPU 核时、高频/级联风暴归因与迷你趋势图）、目录纯本地 AST 静态快评、本地 EXPLAIN/实跑结果，以及**任务责任人与钉钉部门**（通过观远 `/api/global-search` 全量采集责任人并调用本机 `dws` 解析多级部门与岗位，SQLite 缓存 24h，首次空库自动后台同步，支持「一级部门 / 具体子部门 / 待确认 / 未匹配」分层筛选、部门联动责任人筛选、同名消歧与离职/特殊账号手工映射校准）；顶部配备折叠式全平台 24h 排队与算力分布条及一行紧凑状态条，左侧 ETL 目录树默认折叠为窄边栏；结合本地 `etl_inputs`、自动缓存的全量观远**数据回写目录**（`/api/directory/DATA_WRITE_BACK`，24h TTL，支持 DB/飞书表格/飞书多维表类型展示）与按需/Top-30 后台 `resource-atlas` 卡片核验划分防误判「治理 ROI 四象限」（仅 `下游 ETL=0、已核验卡片=0 且数据回写=0` 才标无消费僵尸，有回写任务自动免核卡片）；支持行内展开近 10 次运行明细、按 `taskId` 永久缓存观远 Job-Engine 报错指纹库，以及勾选批量执行 Spark `EXPLAIN` 或核验下游卡片消费。
+  - **单页三层漏斗（Level 2 & Level 3）**：顶部 ETL 头卡展示责任人、完整部门路径、岗位、快捷校准入口与下游 ETL/回写/卡片消费概况；一句话结论卡片同步展示责任人与异步按需拉取的**观远审计最近保存/修改人**（`POST /api/audit/list`，仅查 `saveEtl / saveEtlDraft / editEtl`，SQLite 缓存 1h 并随 ETL `utime` 自动失效，联动钉钉部门并在非责任人修改时高亮标记，支持展开近 10 条修改记录抽屉），叠加线上报错指纹/调度/Diff 摘要卡（已有报告时输入表准备区默认折叠为顶部胶囊，支持 1–5 并发一键准备缺失表）→ 中部「步骤耗时/代价瀑布条」（高亮覆盖 80% 耗时的热点步骤并叠加单步 Diff 涨跌）→ 底部「选中片段证据面板」（白话指标翻译、AST 行号 SQL 高亮含大表 `collect_set/list` 与多输出/宽表红线、同步骤合并的观远只读轻探针及内联口径释义提示）；整链物理计划与本机 Spark UI（`127.0.0.1:4040`）原始 Stages/Executions 收拢在底部折叠抽屉。
+- **前端**：`frontend/src/components/performance/PerformancePage.tsx`、`PerfUnifiedBoard.tsx`、`PerfOwnerEditModal.tsx`、`PerfHourlyBanner.tsx`、`PerfSparkline.tsx`、`PerfMetricHelp.tsx`、`PerfHoverTip.tsx`、`PerfEtlTree.tsx`、`PerfEtlPane.tsx`、`PerfReportView.tsx`、`PerfSummaryHeader.tsx`、`PerfWaterfall.tsx`、`PerfStepEvidence.tsx`、`PerfRawDrawer.tsx`、`PerfPlanTree.tsx`、`PerfSqlSnippet.tsx`、`perfFormat.ts`、`performance.css`
+- **后端**：`backend/app/services/perf.py`、`backend/app/services/perf_ast.py`、`backend/app/services/perf_compiler.py`、`backend/app/services/perf_online.py`、`backend/app/services/perf_owners.py`、`backend/app/services/perf_writeback.py`、`backend/app/services/perf_audit.py`、`backend/app/services/perf_batch.py`、`backend/app/services/spark_ui.py`
 
 ### 全局共享与基础设施
 

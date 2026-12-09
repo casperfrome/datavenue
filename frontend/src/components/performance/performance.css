@@ -2602,6 +2602,65 @@
   overflow-x: auto;
 }
 
+.perf-table-scroll-custom {
+  scrollbar-width: none;
+}
+
+.perf-table-scroll-custom::-webkit-scrollbar {
+  display: none;
+}
+
+.perf-hscroll-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 15;
+  padding: 6px 12px;
+  background: var(--bg);
+  border-top: 1px solid var(--line);
+  border-radius: 0 0 8px 8px;
+  box-shadow: 0 -2px 8px rgba(15, 23, 42, 0.06);
+  user-select: none;
+}
+
+.perf-hscroll-bar.dragging {
+  cursor: grabbing;
+}
+
+.perf-hscroll-track {
+  position: relative;
+  width: 100%;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--bg-3);
+  cursor: pointer;
+  touch-action: none;
+  outline: none;
+}
+
+.perf-hscroll-track:focus-visible {
+  box-shadow: 0 0 0 2px var(--accent-bg), 0 0 0 3px var(--accent);
+}
+
+.perf-hscroll-thumb {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+  border-radius: 999px;
+  background: #94a3b8;
+  cursor: grab;
+  transition: background-color 0.15s ease;
+}
+
+.perf-hscroll-thumb:hover {
+  background: #64748b;
+}
+
+.perf-hscroll-thumb.dragging {
+  background: var(--accent);
+  cursor: grabbing;
+}
+
 .perf-th-inline {
   display: inline-flex;
   align-items: center;
@@ -3614,4 +3673,397 @@
   .perf-wf-badges {
     justify-content: flex-start;
   }
+}
+
+/* ---- Owner & DingTalk Department UI ---- */
+.perf-select-dept {
+  max-width: 210px;
+}
+
+.perf-select-owner {
+  max-width: 170px;
+}
+
+.perf-btn-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #fef3c7;
+  color: #b45309;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.perf-owner-cell {
+  min-width: 126px;
+  max-width: 190px;
+}
+
+.perf-owner-name-btn {
+  border: 0;
+  background: none;
+  padding: 0;
+  font: inherit;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+}
+
+.perf-owner-name-btn:hover,
+.perf-owner-name-btn.on {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.perf-owner-edit-icon {
+  border: 0;
+  background: none;
+  padding: 2px;
+  color: var(--muted);
+  cursor: pointer;
+  border-radius: 4px;
+  opacity: 0;
+  display: inline-flex;
+  align-items: center;
+  transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+.perf-unified-row:hover .perf-owner-edit-icon,
+.perf-owner-edit-icon:focus-visible {
+  opacity: 1;
+}
+
+.perf-owner-edit-icon:hover {
+  background: var(--bg-3);
+  color: var(--accent);
+}
+
+.perf-owner-dept-line {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.perf-etl-owner-bar {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.perf-etl-owner-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  color: var(--text);
+}
+
+.perf-owner-summary-pill {
+  border-color: #dbeafe;
+  background: #f8fbff;
+}
+
+.perf-owner-summary-pill.clickable {
+  cursor: pointer;
+}
+
+.perf-owner-summary-pill.clickable:hover {
+  border-color: #93c5fd;
+  background: #eff6ff;
+}
+
+/* Writeback downstream badges & Audit recent-editor pill/drawer */
+.perf-wb-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #ecfdf5;
+  color: #047857;
+  border: 1px solid #a7f3d0;
+  white-space: nowrap;
+}
+
+.perf-audit-summary-pill {
+  border-color: #e2e8f0;
+  background: #f8fafc;
+}
+
+.perf-audit-summary-pill.differs {
+  border-color: #fcd34d;
+  background: #fffbeb;
+}
+
+.perf-audit-summary-pill.clickable {
+  cursor: pointer;
+}
+
+.perf-audit-summary-pill.clickable:hover,
+.perf-audit-summary-pill.on {
+  border-color: #93c5fd;
+  background: #eff6ff;
+}
+
+.perf-audit-table {
+  margin-top: 4px;
+  font-size: 12px;
+}
+
+.perf-audit-table th,
+.perf-audit-table td {
+  padding: 5px 8px;
+}
+
+/* Calibration Modal */
+.perf-owner-modal-sm {
+  width: min(560px, 92vw);
+}
+
+.perf-owner-modal-lg {
+  width: min(860px, 94vw);
+}
+
+.perf-owner-modal-body {
+  display: grid;
+  grid-template-columns: 270px 1fr;
+  gap: 14px;
+  padding: 14px 16px;
+  min-height: 360px;
+  max-height: 74vh;
+  overflow: hidden;
+}
+
+.perf-owner-modal-body.single {
+  grid-template-columns: 1fr;
+  min-height: auto;
+  overflow: auto;
+}
+
+.perf-owner-dir-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--line);
+  padding-right: 12px;
+}
+
+.perf-owner-dir-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.perf-owner-dir-row {
+  width: 100%;
+  text-align: left;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  border-radius: 6px;
+  padding: 7px 9px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.perf-owner-dir-row:hover {
+  border-color: #cbd5e1;
+  background: var(--bg-2);
+}
+
+.perf-owner-dir-row.on {
+  border-color: #93c5fd;
+  background: var(--accent-bg);
+}
+
+.perf-owner-dir-row-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+}
+
+.perf-owner-dir-row-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.perf-owner-dir-row-sub > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.perf-owner-edit-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  overflow: auto;
+}
+
+.perf-owner-current-card {
+  padding: 10px 12px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--bg-2);
+}
+
+.perf-owner-form-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.perf-owner-cands {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.perf-owner-cand-card {
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  cursor: pointer;
+}
+
+.perf-owner-cand-card:hover {
+  border-color: #93c5fd;
+  background: #f8fbff;
+}
+
+.perf-owner-cand-card.on {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+}
+
+@media (max-width: 780px) {
+  .perf-owner-modal-body {
+    grid-template-columns: 1fr;
+  }
+  .perf-owner-dir-pane {
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    padding-right: 0;
+    padding-bottom: 10px;
+    max-height: 200px;
+  }
+}
+
+/* ---- Structured Hover Tooltip Card (PerfHoverTip) ---- */
+.perf-tip-anchor {
+  display: inline-flex;
+  align-items: center;
+}
+
+.perf-hover-card {
+  position: fixed;
+  z-index: 1000;
+  width: max-content;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid #cbd5e1;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16), 0 2px 6px rgba(15, 23, 42, 0.06);
+  color: var(--text);
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-align: left;
+  white-space: normal;
+  animation: perf-hover-fade-in 0.12s ease-out;
+}
+
+@keyframes perf-hover-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.perf-hover-card-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.35;
+}
+
+.perf-hover-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #334155;
+}
+
+.perf-hover-tag {
+  flex: none;
+  min-width: 46px;
+  text-align: center;
+  font-size: 10px;
+  font-weight: 650;
+  padding: 1px 5px;
+  border-radius: 4px;
+  margin-top: 1px;
+  white-space: nowrap;
+}
+
+.perf-hover-tag.what {
+  background: #e2e8f0;
+  color: #334155;
+}
+
+.perf-hover-tag.when {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+
+.perf-hover-tag.cost {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.perf-hover-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.perf-hover-status {
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--line);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+  white-space: pre-wrap;
 }

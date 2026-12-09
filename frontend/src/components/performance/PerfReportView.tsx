@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react'
-import type { PerfDiagnostic, PerfOnlineHistory, PerfRunDetail } from '../../api'
+import type { PerfAuditHistory, PerfDiagnostic, PerfOnlineHistory, PerfOwnerInfo, PerfRunDetail } from '../../api'
 import PerfRawDrawer from './PerfRawDrawer'
 import PerfStepEvidence from './PerfStepEvidence'
 import PerfSummaryHeader from './PerfSummaryHeader'
@@ -7,22 +7,33 @@ import PerfWaterfall from './PerfWaterfall'
 
 interface Props {
   run: PerfRunDetail
+  ownerOverride?: PerfOwnerInfo | null
+  auditHistory?: PerfAuditHistory | null
+  auditLoading?: boolean
   onlineOverride?: PerfOnlineHistory | null
   refreshingOnline?: boolean
   probing?: boolean
   onRefreshOnline?: () => void
+  onRefreshAudit?: () => void
   onRunProbes?: (probeIds: string[], forceRefresh: boolean) => Promise<void>
+  onEditOwner?: () => void
 }
 
 export default function PerfReportView({
   run,
+  ownerOverride,
+  auditHistory,
+  auditLoading,
   onlineOverride,
   refreshingOnline,
   probing,
   onRefreshOnline,
+  onRefreshAudit,
   onRunProbes,
+  onEditOwner,
 }: Props) {
   const online = onlineOverride ?? run.onlineStats
+  const owner = ownerOverride ?? run.owner ?? null
 
   const computeSteps = useMemo(
     () => (run.steps || []).filter((s) => s.type !== 'INPUT_DATASET'),
@@ -75,11 +86,16 @@ export default function PerfReportView({
       {/* Level 2a: One-sentence conclusion + core metrics + error fingerprint banner */}
       <PerfSummaryHeader
         run={run}
+        owner={owner}
+        auditHistory={auditHistory}
+        auditLoading={auditLoading}
         online={online}
         computeStepCount={computeSteps.length}
         globalDiags={globalDiags}
         refreshingOnline={refreshingOnline}
         onRefreshOnline={onRefreshOnline}
+        onRefreshAudit={onRefreshAudit}
+        onEditOwner={onEditOwner}
         onJumpProbe={(run.probePlan || []).length > 0 ? handleJumpProbe : undefined}
       />
 

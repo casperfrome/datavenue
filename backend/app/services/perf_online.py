@@ -1146,6 +1146,14 @@ async def fetch_etl_downstream_consumption(
     out_ids: list[str] = list(local_info["outputDsIds"])
     local_etls = int(local_info["downstreamEtlCount"])
 
+    from .perf_writeback import load_flow_writeback_map
+
+    wb_info = load_flow_writeback_map(db, {flow_id: local_info}).get(flow_id) or {
+        "count": 0,
+        "typeCounts": {},
+        "tasks": [],
+    }
+
     if not force_refresh:
         cached = db.one("SELECT * FROM perf_downstream_cache WHERE flow_id = ?", (flow_id,))
         if cached and _is_fresh(cached["fetched_at"], DOWNSTREAM_CACHE_TTL_SEC):
@@ -1157,6 +1165,9 @@ async def fetch_etl_downstream_consumption(
                 "downstreamDatasets": int(cached["downstream_datasets"] or 0),
                 "downstreamPages": int(cached["downstream_pages"] or 0),
                 "downstreamCards": int(cached["downstream_cards"] or 0),
+                "downstreamWritebacks": int(wb_info["count"]),
+                "writebackTypes": wb_info["typeCounts"],
+                "writebackTasks": wb_info["tasks"],
                 "cardVerified": True,
                 "cached": True,
                 "fetchedAt": cached["fetched_at"],
@@ -1182,6 +1193,9 @@ async def fetch_etl_downstream_consumption(
             "downstreamDatasets": 0,
             "downstreamPages": 0,
             "downstreamCards": 0,
+            "downstreamWritebacks": int(wb_info["count"]),
+            "writebackTypes": wb_info["typeCounts"],
+            "writebackTasks": wb_info["tasks"],
             "cardVerified": True,
             "cached": False,
             "fetchedAt": stamp,
@@ -1231,6 +1245,9 @@ async def fetch_etl_downstream_consumption(
             "downstreamDatasets": 0,
             "downstreamPages": 0,
             "downstreamCards": 0,
+            "downstreamWritebacks": int(wb_info["count"]),
+            "writebackTypes": wb_info["typeCounts"],
+            "writebackTasks": wb_info["tasks"],
             "cardVerified": False,
             "cached": False,
             "fetchedAt": None,
@@ -1265,6 +1282,9 @@ async def fetch_etl_downstream_consumption(
         "downstreamDatasets": len(ds_seen),
         "downstreamPages": len(page_seen),
         "downstreamCards": len(card_seen),
+        "downstreamWritebacks": int(wb_info["count"]),
+        "writebackTypes": wb_info["typeCounts"],
+        "writebackTasks": wb_info["tasks"],
         "cardVerified": True,
         "cached": False,
         "fetchedAt": stamp,
@@ -1285,18 +1305,19 @@ def classify_governance_quadrant(
     downstream_cards: int | None,
     card_verified: bool,
     has_online: bool,
+    downstream_writebacks: int = 0,
 ) -> dict[str, Any]:
-    """Classify an ETL into the 4-quadrant Governance ROI matrix without falsely flagging APP card tables as zombies."""
+    """Classify an ETL into the 4-quadrant Governance ROI matrix without falsely flagging APP card or writeback tables as zombies."""
     p90 = float(p90_exec_sec or 0.0)
     tot_cpu = float(total_cpu_sec or 0.0)
     tot_exec = float(total_exec_sec or 0.0)
     rpd = float(runs_per_day or 0.0)
     ur = float(unstable_rate or 0.0)
     cards = int(downstream_cards or 0) if card_verified else 0
+    writebacks = max(0, int(downstream_writebacks or 0))
 
-    has_consumption = downstream_etl_count > 0 or (card_verified and cards > 0)
-    confirmed_zero = card_verified and downstream_etl_count == 0 and cards == 0
-    card_check_pending = (not card_verified) and downstream_etl_count == 0
+    confirmed_zero = card_verified and downstream_etl_count == 0 and cards == 0 and writebacks == 0
+    card_check_pending = (not card_verified) and downstream_etl_count == 0 and writebacks == 0
     is_heavy = (p90 >= 300) or (tot_cpu >= 3600) or (tot_exec >= 1200) or (ur >= 0.20)
     is_active_cost = (tot_cpu >= 600) or (tot_exec >= 180) or (p90 >= 60) or (rpd >= 1.0)
 
@@ -1306,7 +1327,7 @@ def classify_governance_quadrant(
             "label": "无消费僵尸",
             "tone": "bad",
             "cardCheckPending": False,
-            "reason": "已核验下游 ETL=0 且引用卡片=0，但仍在持续消耗算力，建议灰度下线（先改手动观察）。",
+            "reason": "已核验下游 ETL=0、引用卡片=0 且数据回写=0，但仍在持续消耗算力，建议灰度下线（先改手动观察）。",
         }
 
     if has_online and (
@@ -1328,14 +1349,19 @@ def classify_governance_quadrant(
                 "label": "待核慢链路",
                 "tone": "bad" if (p90 >= 900 or tot_cpu >= 14400 or ur >= 0.20) else "warn",
                 "cardCheckPending": True,
-                "reason": "算力/耗时靠前且无下游 ETL，建议先核验是否被 BI 看板卡片直接消费，确认核心后再深调或灰度下线。",
+                "reason": "算力/耗时靠前且无下游 ETL 与数据回写，建议先核验是否被 BI 看板卡片直接消费，确认核心后再深调或灰度下线。",
             }
+        wb_only_note = (
+            f"存在 {writebacks} 个数据回写下游消费"
+            if writebacks > 0 and downstream_etl_count == 0 and cards == 0
+            else "存在明确下游消费"
+        )
         return {
             "quadrant": "core_slow",
             "label": "核心慢链路",
             "tone": "bad" if (p90 >= 900 or tot_cpu >= 14400 or ur >= 0.20) else "warn",
             "cardCheckPending": False,
-            "reason": "高算力/高耗时且存在明确下游消费，优先做 AST + EXPLAIN + 探针 + Spark 实跑深度调优。",
+            "reason": f"高算力/高耗时且{wb_only_note}，优先做 AST + EXPLAIN + 探针 + Spark 实跑深度调优。",
         }
 
     if not has_online and risk_score is not None and risk_score < 60:
@@ -1385,6 +1411,9 @@ def _enrich_leaderboard_with_local(db: Database, items: list[dict[str, Any]]) ->
 
     local_ds_map = compute_local_downstream_map(db)
     atlas_cache = load_downstream_cache_map(db)
+    from .perf_writeback import load_flow_writeback_map
+
+    wb_map = load_flow_writeback_map(db, local_ds_map, max_tasks_per_flow=10)
 
     # Batch-load cached task errors for inline recentRuns (zero HTTP calls)
     all_tids = [
@@ -1446,7 +1475,9 @@ def _enrich_leaderboard_with_local(db: Database, items: list[dict[str, Any]]) ->
 
         lds = local_ds_map.get(resolved_fid or "") or {"outputCount": 0, "outputDsIds": [], "downstreamEtlCount": 0}
         ac = atlas_cache.get(resolved_fid or "")
+        wb = wb_map.get(resolved_fid or "") or {"count": 0, "typeCounts": {}, "tasks": []}
         ds_etls = max(int(lds["downstreamEtlCount"]), int(ac["downstreamEtlCount"]) if ac else 0)
+        ds_writebacks = int(wb["count"])
         card_verified = bool(ac and ac.get("cardVerified"))
         ds_cards = int(ac["downstreamCards"]) if card_verified and ac else None
         ds_pages = int(ac["downstreamPages"]) if card_verified and ac else None
@@ -1463,6 +1494,7 @@ def _enrich_leaderboard_with_local(db: Database, items: list[dict[str, Any]]) ->
             downstream_cards=ds_cards,
             card_verified=card_verified,
             has_online=True,
+            downstream_writebacks=ds_writebacks,
         )
 
         enriched.append(
@@ -1484,6 +1516,9 @@ def _enrich_leaderboard_with_local(db: Database, items: list[dict[str, Any]]) ->
                 "downstreamEtlCount": ds_etls,
                 "downstreamCards": ds_cards,
                 "downstreamPages": ds_pages,
+                "downstreamWritebacks": ds_writebacks,
+                "writebackTypes": wb["typeCounts"],
+                "writebackTasks": wb["tasks"],
                 "cardVerified": card_verified,
                 "downstreamFetchedAt": ac.get("fetchedAt") if ac else None,
                 "governance": gov,

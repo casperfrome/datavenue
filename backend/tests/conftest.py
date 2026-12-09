@@ -4,6 +4,7 @@ import pytest
 import respx
 from fastapi.testclient import TestClient
 
+from backend.app import dingtalk
 from backend.app.db import Database, now
 from backend.app.guan.client import GuanClient
 from backend.app.main import create_app
@@ -38,9 +39,12 @@ def mock():
 
 
 @pytest.fixture
-def client(creds, db, mock):
+def client(creds, db, mock, monkeypatch):
+    # Prevent unrelated tests from invoking the host `dws` binary or auto-calling unmocked /api/global-search.
+    monkeypatch.setattr(dingtalk, "resolve_dws_bin", lambda: None)
     app = create_app()
     app.state.client = GuanClient(credentials=creds, base_url=BASE)
     app.state.db = db
     with TestClient(app) as c:
+        app.state.perf.owner_sync_job.auto_sync_enabled = False
         yield c

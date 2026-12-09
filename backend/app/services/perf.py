@@ -32,6 +32,7 @@ from .perf_ast import (
     extract_probe_candidates,
     propagate_dag_volumes,
 )
+from .perf_audit import fetch_etl_audit_history
 from .perf_batch import PerfBatchExplainJob, PerfQuickAuditJob
 from .perf_compiler import (
     compile_etl_for_perf,
@@ -56,6 +57,20 @@ from .perf_online import (
     fetch_slow_leaderboard,
     fetch_task_error_detail,
     load_downstream_cache_map,
+)
+from .perf_owners import (
+    PerfOwnerSyncJob,
+    get_flow_owner,
+    list_owner_directory,
+    load_flow_owner_map,
+    search_dingtalk_candidates,
+    update_owner_mapping,
+    upsert_single_etl_owner,
+)
+from .perf_writeback import (
+    get_writeback_sync_status,
+    load_flow_writeback_map,
+    sync_writeback_directory,
 )
 from .query import QueryService, unwrap
 from .spark_ui import SparkUIClient, summarize_spark_metrics
@@ -325,6 +340,7 @@ class PerfEtlSyncJob:
                 stamp,
             ),
         )
+        upsert_single_etl_owner(self.db, flow_id, etl)
         return {"etl": etl, "summary": summary, "name": name, "dirPath": dpath, "syncedAt": stamp}
 
     async def run(self, prefix: str, force: bool):
@@ -520,6 +536,7 @@ class PerfService:
         self.quick_audit_job = PerfQuickAuditJob(db)
         self.batch_explain_job = PerfBatchExplainJob(db, self._start_explain_for_batch, self._wait_for_run)
         self.downstream_batch_job = PerfDownstreamBatchJob(client, db)
+        self.owner_sync_job = PerfOwnerSyncJob(client, db)
         self._active_runs: dict[int, asyncio.Task] = {}
         self._sample_locks: dict[str, asyncio.Lock] = {}
 
@@ -555,6 +572,7 @@ class PerfService:
         await self.quick_audit_job.stop()
         await self.batch_explain_job.stop()
         await self.downstream_batch_job.stop()
+        await self.owner_sync_job.stop()
         tasks = list(self._active_runs.values())
         for t in tasks:
             if not t.done():
@@ -586,6 +604,8 @@ class PerfService:
             "quickAudit": self.quick_audit_job.status(),
             "batchExplain": self.batch_explain_job.status(),
             "downstreamBatch": self.downstream_batch_job.status(),
+            "ownerSync": self.owner_sync_job.status(),
+            "writebackSync": get_writeback_sync_status(self.db),
             "leaderboardCachedAt": lb_cache["fetched_at"] if lb_cache else None,
             "analyzedFlowCount": analyzed_flows,
             "recentRuns": recent_runs,
@@ -661,6 +681,7 @@ class PerfService:
                 "evaluatedAt": qr["evaluated_at"],
             }
 
+        owner_by_flow = load_flow_owner_map(self.db)
         needle = q_text.strip().casefold()
         items: list[dict[str, Any]] = []
         counts = {"total": 0, "synced": 0, "analyzed": 0, "highRisk": 0}
@@ -670,6 +691,7 @@ class PerfService:
             is_synced = r["syncStatus"] == "ok"
             latest = latest_by_flow.get(fid)
             qscore = quick_by_flow.get(fid)
+            owner = owner_by_flow.get(fid)
             is_analyzed = bool((latest and latest["status"] == "done") or qscore)
             has_high = bool(
                 (latest and latest["status"] == "done" and (latest.get("riskCounts") or {}).get("high", 0) > 0)
@@ -691,7 +713,8 @@ class PerfService:
             if filter_mode == "high_risk" and not has_high:
                 continue
             if needle:
-                hay = f"{r['name'] or ''} {r['dirPath'] or ''} {fid}".casefold()
+                owner_hay = f"{(owner or {}).get('displayName') or ''} {(owner or {}).get('guanName') or ''} {(owner or {}).get('primaryDeptPath') or ''}"
+                hay = f"{r['name'] or ''} {r['dirPath'] or ''} {fid} {owner_hay}".casefold()
                 if needle not in hay:
                     continue
 
@@ -715,6 +738,8 @@ class PerfService:
                     "syncError": r["syncError"],
                     "syncedAt": r["syncedAt"],
                     "savedSqlId": r["savedSqlId"],
+                    "ownerName": (owner or {}).get("displayName") or None,
+                    "deptLabel": (owner or {}).get("primaryLeafDept") or None,
                     "latestRun": latest,
                     "quickScore": qscore,
                 }
@@ -849,6 +874,11 @@ class PerfService:
             "downstreamEtlCount": 0,
         }
         cached_ds = load_downstream_cache_map(self.db).get(flow_id)
+        wb_info = load_flow_writeback_map(self.db, {flow_id: local_ds}).get(flow_id) or {
+            "count": 0,
+            "typeCounts": {},
+            "tasks": [],
+        }
         downstream_info = {
             "flowId": flow_id,
             "outputCount": int(local_ds["outputCount"]),
@@ -860,6 +890,9 @@ class PerfService:
             "downstreamDatasets": int(cached_ds["downstreamDatasets"]) if cached_ds else 0,
             "downstreamPages": int(cached_ds["downstreamPages"]) if cached_ds else 0,
             "downstreamCards": int(cached_ds["downstreamCards"]) if cached_ds else 0,
+            "downstreamWritebacks": int(wb_info["count"]),
+            "writebackTypes": wb_info["typeCounts"],
+            "writebackTasks": wb_info["tasks"],
             "cardVerified": bool(cached_ds and cached_ds.get("cardVerified")),
             "fetchedAt": cached_ds.get("fetchedAt") if cached_ds else None,
         }
@@ -882,6 +915,7 @@ class PerfService:
             "inputs": inputs,
             "allInputsReady": all_ready,
             "downstream": downstream_info,
+            "owner": get_flow_owner(self.db, flow_id),
             "runs": runs,
         }
 
@@ -938,6 +972,22 @@ class PerfService:
             force_refresh=refresh,
         )
 
+    async def sync_writeback(self, *, force: bool = True) -> dict[str, Any]:
+        """Force-refresh (or lazily refresh) the Guandata data-writeback directory cache."""
+        return await sync_writeback_directory(self.client, self.db, force=force)
+
+    async def get_etl_audit_history(self, flow_id: str, *, refresh: bool = False) -> dict[str, Any]:
+        """On-demand Guandata audit log lookup for one ETL's recent saves/edits (1h + utime cached)."""
+        row = self.db.one("SELECT utime FROM perf_etl_catalog WHERE flow_id = ?", (flow_id,))
+        utime_str = str((row or {}).get("utime") or "")
+        return await fetch_etl_audit_history(
+            self.client,
+            self.db,
+            flow_id,
+            etl_utime=utime_str,
+            force_refresh=refresh,
+        )
+
     def start_downstream_batch(
         self,
         flow_ids: list[str] | None = None,
@@ -952,6 +1002,7 @@ class PerfService:
         if not picked:
             local_ds = compute_local_downstream_map(self.db)
             atlas_cache = load_downstream_cache_map(self.db)
+            wb_map = load_flow_writeback_map(self.db, local_ds)
             flows_by_name = {
                 str(r["name"] or "").strip(): r["flow_id"]
                 for r in self.db.all("SELECT flow_id, name FROM etl_flows")
@@ -978,6 +1029,8 @@ class PerfService:
                     continue
                 lds = local_ds.get(fid) or {"downstreamEtlCount": 0}
                 if int(lds.get("downstreamEtlCount") or 0) > 0:
+                    continue
+                if int((wb_map.get(fid) or {}).get("count") or 0) > 0:
                     continue
                 if not force_refresh:
                     ac = atlas_cache.get(fid)
@@ -1017,9 +1070,12 @@ class PerfService:
 
     async def get_unified_rankings(self, days: int = 7, *, refresh: bool = False) -> dict[str, Any]:
         """Unified Level-1 board merging Guandata online slow ETLs, static quick-audit scores, local EXPLAIN/Profile runs,
-        downstream ETL/card consumption, and 4-quadrant governance ROI tags into a single table.
+        downstream ETL/card consumption, owner/department info, and 4-quadrant governance ROI tags into a single table.
         """
+        self.owner_sync_job.maybe_start_auto_sync()
+        wb_sync = await sync_writeback_directory(self.client, self.db, force=refresh)
         lb = await fetch_slow_leaderboard(self.client, self.db, days=days, refresh=refresh)
+        owner_by_flow = load_flow_owner_map(self.db)
 
         # Load local completed perf_runs (latest overall + latest profile run per flow)
         latest_run_by_flow: dict[str, dict[str, Any]] = {}
@@ -1053,6 +1109,7 @@ class PerfService:
         }
         local_ds_map = compute_local_downstream_map(self.db)
         atlas_cache = load_downstream_cache_map(self.db)
+        wb_map = load_flow_writeback_map(self.db, local_ds_map, max_tasks_per_flow=10)
 
         unified: list[dict[str, Any]] = []
         seen_flow_ids: set[str] = set()
@@ -1097,6 +1154,7 @@ class PerfService:
                 }
 
             local_profile_ms = int(prun["total_local_ms"]) if prun and prun.get("total_local_ms") else None
+            owner_info = owner_by_flow.get(fid or "") or owner_by_flow.get(str(it.get("objectId") or ""))
 
             unified.append(
                 {
@@ -1104,6 +1162,7 @@ class PerfService:
                     "name": it.get("objectName") or (flows_by_id.get(fid or "") or {}).get("name") or fid or "未知 ETL",
                     "hasOnline": True,
                     "triggerType": (cat or {}).get("trigger_type"),
+                    "owner": owner_info,
                     "localProfileMs": local_profile_ms,
                     "latestRunMode": latest_run_mode,
                     "latestRunFinishedAt": latest_run_finished_at,
@@ -1188,7 +1247,9 @@ class PerfService:
 
             lds = local_ds_map.get(fid) or {"outputCount": 0, "outputDsIds": [], "downstreamEtlCount": 0}
             ac = atlas_cache.get(fid)
+            wb = wb_map.get(fid) or {"count": 0, "typeCounts": {}, "tasks": []}
             ds_etls = max(int(lds["downstreamEtlCount"]), int(ac["downstreamEtlCount"]) if ac else 0)
+            ds_writebacks = int(wb["count"])
             card_verified = bool(ac and ac.get("cardVerified"))
             ds_cards = int(ac["downstreamCards"]) if card_verified and ac else None
             ds_pages = int(ac["downstreamPages"]) if card_verified and ac else None
@@ -1205,6 +1266,7 @@ class PerfService:
                 downstream_cards=ds_cards,
                 card_verified=card_verified,
                 has_online=False,
+                downstream_writebacks=ds_writebacks,
             )
 
             unified.append(
@@ -1263,9 +1325,13 @@ class PerfService:
                     "downstreamEtlCount": ds_etls,
                     "downstreamCards": ds_cards,
                     "downstreamPages": ds_pages,
+                    "downstreamWritebacks": ds_writebacks,
+                    "writebackTypes": wb["typeCounts"],
+                    "writebackTasks": wb["tasks"],
                     "cardVerified": card_verified,
                     "downstreamFetchedAt": ac.get("fetchedAt") if ac else None,
                     "governance": gov,
+                    "owner": owner_by_flow.get(fid),
                 }
             )
 
@@ -1299,6 +1365,9 @@ class PerfService:
             "failedOrUnstable": sum(
                 1 for x in unified if int(x.get("failedCount") or 0) + int(x.get("canceledCount") or 0) > 0
             ),
+            "ownerAmbiguous": sum(1 for x in unified if (x.get("owner") or {}).get("matchStatus") == "ambiguous"),
+            "ownerUnmatched": sum(1 for x in unified if (x.get("owner") or {}).get("matchStatus") == "unmatched"),
+            "withWriteback": sum(1 for x in unified if int(x.get("downstreamWritebacks") or 0) > 0),
         }
 
         return {
@@ -1317,8 +1386,48 @@ class PerfService:
             "peakSummary": lb.get("peakSummary"),
             "counts": counts,
             "downstreamBatch": self.downstream_batch_job.status(),
+            "ownerSync": self.owner_sync_job.status(),
+            "writebackSync": wb_sync,
             "items": unified,
         }
+
+    # ---- owner directory & manual calibration ----
+    def list_owners(self) -> dict[str, Any]:
+        return {
+            **list_owner_directory(self.db),
+            "sync": self.owner_sync_job.status(),
+        }
+
+    async def search_dingtalk_owners(self, query: str) -> list[dict[str, Any]]:
+        return await search_dingtalk_candidates(query, dws_provider=self.owner_sync_job.dws_provider)
+
+    async def update_owner(
+        self,
+        owner_key: str,
+        *,
+        mode: str,
+        ding_user_id: str | None = None,
+        display_name: str | None = None,
+        dept_path: str | None = None,
+        title: str | None = None,
+        manual_note: str = "",
+    ) -> dict[str, Any]:
+        try:
+            return await update_owner_mapping(
+                self.db,
+                owner_key,
+                mode=mode,
+                ding_user_id=ding_user_id,
+                display_name=display_name,
+                dept_path=dept_path,
+                title=title,
+                manual_note=manual_note,
+                dws_provider=self.owner_sync_job.dws_provider,
+            )
+        except ValueError as e:
+            msg = str(e)
+            status = 404 if "未找到责任人记录" in msg else 400
+            raise PerfError("OWNER_UPDATE_FAILED", msg, status) from None
 
     def start_quick_audit(self, dir_prefix: str = "") -> dict[str, Any]:
         return self.quick_audit_job.start(dir_prefix)
@@ -1687,6 +1796,7 @@ class PerfService:
             "flowName": r["flow_name"],
             "dirPath": r["dir_path"],
             "etlVersion": r["etl_version"],
+            "owner": get_flow_owner(self.db, r["flow_id"]),
             "mode": r["mode"],
             "status": r["status"],
             "currentStep": r["current_step"],
@@ -2290,6 +2400,7 @@ class PerfService:
                         "name": primary_out.get("name"),
                         "outputDsId": primary_out.get("outputDsId"),
                         "operatorCounts": chain_plan["formatted"].get("operatorCounts") or {},
+                        "pushedFilters": chain_plan["formatted"].get("pushedFilters") or [],
                         "planError": chain_plan["formatted"].get("planError"),
                     }
                 ]
@@ -2300,6 +2411,7 @@ class PerfService:
                             "name": extra_out.get("name"),
                             "outputDsId": extra_out.get("outputDsId"),
                             "operatorCounts": parsed_extra.get("operatorCounts") or {},
+                            "pushedFilters": parsed_extra.get("pushedFilters") or [],
                             "planError": parsed_extra.get("planError"),
                         }
                     )
@@ -2640,6 +2752,7 @@ class PerfService:
                         "name": primary_out.get("name"),
                         "outputDsId": primary_out.get("outputDsId"),
                         "operatorCounts": chain_plan["formatted"].get("operatorCounts") or {},
+                        "pushedFilters": chain_plan["formatted"].get("pushedFilters") or [],
                         "planError": chain_plan["formatted"].get("planError"),
                     }
                 ]
@@ -2651,6 +2764,7 @@ class PerfService:
                                 "name": extra_out.get("name"),
                                 "outputDsId": extra_out.get("outputDsId"),
                                 "operatorCounts": parsed_extra.get("operatorCounts") or {},
+                                "pushedFilters": parsed_extra.get("pushedFilters") or [],
                                 "planError": parsed_extra.get("planError"),
                             }
                         )

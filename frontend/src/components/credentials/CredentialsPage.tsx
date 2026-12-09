@@ -20,6 +20,7 @@ export default function CredentialsPage({ active }: { active: boolean }) {
   const [deepseekInput, setDeepseekInput] = useState('')
   const [deepseekSaving, setDeepseekSaving] = useState(false)
   const [deepseekFeedback, setDeepseekFeedback] = useState<{ ok: boolean; message: string } | 'testing' | null>(null)
+  const [dingtalkTest, setDingtalkTest] = useState<{ ok: boolean; message: string } | 'running' | null>(null)
   const inFlightRef = useRef(false)
   const hasCredRef = useRef(false)
   const prevFeishuKeyRef = useRef<string | null>(null)
@@ -32,6 +33,7 @@ export default function CredentialsPage({ active }: { active: boolean }) {
     if (opts.manual) {
       setTest((cur) => (cur === 'running' ? cur : null))
       setDeepseekFeedback((cur) => (cur === 'testing' ? cur : null))
+      setDingtalkTest((cur) => (cur === 'running' ? cur : null))
     }
     try {
       const next = await api.credentials()
@@ -133,9 +135,19 @@ export default function CredentialsPage({ active }: { active: boolean }) {
     }
   }
 
+  const testDingtalk = async () => {
+    setDingtalkTest('running')
+    try {
+      setDingtalkTest(await api.testDingtalk())
+    } catch (e) {
+      setDingtalkTest({ ok: false, message: errorText(e) })
+    }
+  }
+
   const g = cred?.guan
   const f = cred?.feishu
   const d = cred?.deepseek
+  const dt = cred?.dingtalk
   const guanBusy = startingLogin || !!g?.loggingIn
   const deepseekTrimmed = deepseekInput.trim()
   const deepseekDirty = deepseekTrimmed !== (d?.apiKey ?? '')
@@ -274,6 +286,46 @@ export default function CredentialsPage({ active }: { active: boolean }) {
                 <span className="muted small">明文保存于本机 SQLite（meta 表），修改后点击保存生效。</span>
               </div>
             </section>
+
+            {dt && (
+              <section className="cred-card">
+                <div className="cred-card-head">
+                  <h2>钉钉通讯录（dws CLI）</h2>
+                  <span className={'cred-state ' + (dt.authenticated ? 'ok' : 'bad')}>
+                    <span className={'dot ' + (dt.authenticated ? 'ok' : 'bad')} />
+                    {dt.authenticated ? '已登录' : dt.installed ? '未登录或已过期' : '未安装'}
+                  </span>
+                </div>
+                <dl className="cred-fields">
+                  <Row label="当前账号">{dt.userName ?? '—'}</Row>
+                  <Row label="所属组织">{dt.corpName ?? '—'}</Row>
+                  <Row label="有效期至">{dt.authenticated ? time(dt.expiresAt) : '—'}</Row>
+                  <Row label="CLI 路径">{dt.path ? <code>{dt.path}{dt.cliVersion ? ` (${dt.cliVersion})` : ''}</code> : '—'}</Row>
+                </dl>
+                {dt.error && !dt.authenticated && (
+                  <div className="cred-result bad"><XCircle size={13} /><span>{dt.error}</span></div>
+                )}
+                {dingtalkTest && dingtalkTest !== 'running' && (
+                  <div className={'cred-result ' + (dingtalkTest.ok ? 'ok' : 'bad')}>
+                    {dingtalkTest.ok ? <CheckCircle2 size={13} /> : <XCircle size={13} />}
+                    <span>{dingtalkTest.message}</span>
+                  </div>
+                )}
+                <div className="cred-actions">
+                  <button
+                    className="btn primary"
+                    onClick={() => { void testDingtalk() }}
+                    disabled={dingtalkTest === 'running' || !dt.installed}
+                  >
+                    {dingtalkTest === 'running' ? <Loader2 size={13} className="spin" /> : <PlugZap size={13} />}
+                    测试连接
+                  </button>
+                  <span className="muted small">
+                    只读调用本机 dws CLI，用于「性能分析」识别 ETL 责任人所在部门与岗位；登录过期请在终端运行 <code>dws auth login</code>。
+                  </span>
+                </div>
+              </section>
+            )}
           </div>
         )}
       </div>
